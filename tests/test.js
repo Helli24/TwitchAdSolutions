@@ -58,7 +58,7 @@ function workerTests(format) {
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
         'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'pruneStreamInfos', 'processM3U8'
+        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
 
@@ -123,6 +123,37 @@ function workerTests(format) {
     assertEq(W.getStreamUrlForResolution(encodingsM3u8, { Resolution: '1280x720', FrameRate: 30 }), 'https://video.twitch.tv/720p60.m3u8', 'resolution match without frame-rate match');
     assert(W.getStreamUrlForResolution(encodingsM3u8, { Resolution: '1600x900', FrameRate: 30 }) != null, 'non-exact resolution returns closest');
     assertEq(W.getStreamUrlForResolution('', { Resolution: '1920x1080', FrameRate: 30 }), null, 'null for empty playlist');
+    // 68.15.0: a platform-suffixed backup (site-PS4) comes from another platform's master playlist
+    const ps4Master = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="hvc1.1.2.L123.B0,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000',
+        'https://video.twitch.tv/hevc-1080p60.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1664x936,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000',
+        'https://video.twitch.tv/avc-source.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000',
+        'https://video.twitch.tv/avc-720p60.m3u8'
+    ].join('\n');
+    const avcSource = { Resolution: '1920x1080', FrameRate: 60, Codecs: 'avc1.64002A,mp4a.40.2', Video: 'chunked' };
+    assertEq(W.getStreamUrlForResolution(ps4Master, avcSource), 'https://video.twitch.tv/hevc-1080p60.m3u8', 'unchanged default: exact resolution wins regardless of codec');
+    assertEq(W.getStreamUrlForResolution(ps4Master, avcSource, true), 'https://video.twitch.tv/avc-source.m3u8', 'sameCodecOnly: an HEVC rendition is skipped, the AVC Source (VIDEO="chunked") is taken');
+    assertEq(W.getStreamUrlForResolution(ps4Master, { Resolution: '1280x720', FrameRate: 60, Codecs: 'avc1.4D401F', Video: '720p60' }, true), 'https://video.twitch.tv/avc-720p60.m3u8', 'sameCodecOnly: exact AVC match');
+    const hevcOnly = ps4Master.split('\n').slice(0, 3).join('\n');
+    assertEq(W.getStreamUrlForResolution(hevcOnly, avcSource, true), 'https://video.twitch.tv/hevc-1080p60.m3u8', 'sameCodecOnly: falls back to the unfiltered choice when no AVC variant exists');
+    assertEq(W.getStreamUrlForResolution(encodingsM3u8, { Resolution: '1920x1080', FrameRate: 30 }, true), 'https://video.twitch.tv/1080p30.m3u8', 'sameCodecOnly without known codecs: unchanged result');
+
+    section('parseBackupCandidate (68.15.0)');
+    assertDeepEq(W.parseBackupCandidate('site-PS4'), { playerType: 'site', platform: 'ps4', hasPlatformSuffix: true }, "'site-PS4' is site on platform ps4");
+    assertDeepEq(W.parseBackupCandidate('autoplay'), { playerType: 'autoplay', platform: 'android', hasPlatformSuffix: false }, 'autoplay stays on android');
+    assertDeepEq(W.parseBackupCandidate('embed'), { playerType: 'embed', platform: 'web', hasPlatformSuffix: false }, 'plain types stay on web');
+    assertDeepEq(W.parseBackupCandidate('picture-by-picture'), { playerType: 'picture-by-picture', platform: 'web', hasPlatformSuffix: false }, 'a dash without a platform suffix is part of the type');
+    assertDeepEq(W.parseBackupCandidate('mobile_web'), { playerType: 'mobile_web', platform: 'web', hasPlatformSuffix: false }, 'mobile_web unchanged');
+    const gqlBodies = [];
+    const loadedAccessToken = format.loadWorker(['parseBackupCandidate', 'getAccessToken']);
+    loadedAccessToken.gqlRequest = (body) => { gqlBodies.push(body); return 'sent'; };
+    loadedAccessToken.getAccessToken('chan', 'site-PS4');
+    loadedAccessToken.getAccessToken('chan', 'autoplay');
+    loadedAccessToken.getAccessToken('chan', 'popout');
+    assertDeepEq(gqlBodies.map((b) => b.variables.playerType + '/' + b.variables.platform), ['site/ps4', 'autoplay/android', 'popout/web'], 'the token request carries the parsed player type and platform');
 
     section('stripAdSegments');
     W.AdSegmentCache = new Map();
@@ -811,7 +842,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -824,14 +855,15 @@ async function backupTests(format) {
         info.Urls[variantUrl] = resolution;
         info.ResolutionList.push(resolution);
         W.StreamInfosByUrl[variantUrl] = info;
+        info.CreatedAt = Date.now() - 10 * 60 * 1000;// outside the cold-start window unless a test says otherwise
         return info;
     };
     // Playlists: segment titles 'live' or 'Amazon|1' (ad); the host names who served the segment
     let pdtBase = Date.parse('2026-11-24T20:00:00.000Z');
-    const mediaPlaylist = (host, firstSeq, titles) => {
+    const mediaPlaylist = (host, firstSeq, titles, rollType = 'MIDROLL') => {
         const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + firstSeq];
         if (titles.some((t) => t !== 'live')) {
-            lines.push('#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-11-24T20:00:00.000Z",DURATION=30.0,X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"');
+            lines.push('#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-11-24T20:00:00.000Z",DURATION=30.0,X-TV-TWITCH-AD-ROLL-TYPE="' + rollType + '"');
         }
         titles.forEach((title, i) => {
             lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(pdtBase + (firstSeq + i) * 2000).toISOString());
@@ -850,13 +882,16 @@ async function backupTests(format) {
         if (failingTokenTypes.has(playerType)) return { status: 500, text: async () => 'error' };
         return { status: 200, json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: playerType } } }) };
     };
+    const usherRequests = [];
     const realFetch = async (url) => {
         const parsed = new URL(url);
         if (parsed.hostname === 'usher.ttvnw.net') {
+            usherRequests.push(parsed);
             const type = parsed.searchParams.get('token');
             return { status: 200, text: async () => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=630000,RESOLUTION=640x360,CODECS="avc1.4D401E,mp4a.40.2",FRAME-RATE=30.000\nhttps://' + type + '.backup.invalid/360p.m3u8' };
         }
-        const type = parsed.hostname.split('.')[0];
+        const host = parsed.hostname.split('.')[0];
+        const type = host === 'site-ps4' ? 'site-PS4' : host;// URL host names are lower-case
         return { status: 200, text: async () => mediaPlaylist(type + '.backup.invalid', 100, adTypes.has(type) ? ['Amazon|1', 'Amazon|1', 'Amazon|1'] : ['live', 'live', 'live']) };
     };
     const allSourceTypes = ['autoplay', 'site', 'popout', 'mobile_web', 'embed'];
@@ -1100,6 +1135,67 @@ async function backupTests(format) {
     assertDeepEq(strip.RecoverySegments, [], 'a stale cache is dropped');
     assert(logs.some((l) => l.includes('Recovery segments are') && l.includes('not replaying')), 'dropping a stale cache is logged');
     assertEq(W.RecoverySegmentsMaxAgeMs, 30000, 'recovery segments are replayed for at most 30s');
+
+    section('site-PS4 backup (68.15.0)');
+    // Since Dec 2 every web backup type can carry the preroll; site on platform ps4 was clean on prerolls
+    const nativePreroll = (seq) => mediaPlaylist('native.invalid', seq, ['Amazon|1', 'Amazon|1', 'Amazon|1'], 'PREROLL');
+    W.fetch = async () => ({ blob: async () => null });// a preroll requests one ad segment (upstream behaviour)
+    assertEq(W.SitePs4Backup, true, 'site-PS4 is on by default');
+    assertEq(W.ColdStartWindowMs, 90000, 'the cold-start window is 90s');
+    info = newTrackedStream();
+    adTypes = new Set([...allSourceTypes, 'picture-by-picture']);
+    requested.length = 0;
+    usherRequests.length = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativePreroll(11000), realFetch);
+    assertDeepEq(requested, ['site-PS4'], 'preroll: site-PS4 is requested first and nothing else when it is clean');
+    assertEq(info.ActiveBackupPlayerType, 'site-PS4', 'preroll: a clean site-PS4 is committed');
+    assert(out.includes('site-PS4.backup.invalid/live-'), 'preroll: the player gets the site-PS4 segments');
+    assertEq(usherRequests[0].searchParams.get('player_type'), 'site', 'the usher request for site-PS4 carries player_type=site');
+    assert(logs.some((l) => l.includes('site-PS4 probed first — preroll')), 'the probe is logged');
+    assert(logs.some((l) => l.includes('site-PS4 backup committed — full quality, clean on a preroll')), 'the commit is logged');
+    assert(info.PinnedBackupPlayerType !== 'site-PS4', 'site-PS4 is never pinned');
+    assertEq(info.AllBackupsAdLaden, false, 'a clean site-PS4 is not an all-ad-laden break');
+    await breakEnd(info, 11010);
+
+    // site-PS4 carries the preroll too: the usual order follows
+    info = newTrackedStream();
+    adTypes = new Set(['site-PS4', 'site', 'popout', 'mobile_web', 'embed']);
+    requested.length = 0;
+    usherRequests.length = 0;
+    out = await W.processM3U8(variantUrl, nativePreroll(12000), realFetch);
+    assertDeepEq(requested, ['site-PS4', 'autoplay'], 'preroll, site-PS4 ad-laden: autoplay is next');
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'preroll, site-PS4 ad-laden: autoplay is committed');
+    assertEq(usherRequests[1].searchParams.get('player_type'), null, 'the usher request for a plain type is unchanged');
+    await breakEnd(info, 12010);
+
+    // Midroll long after the stream session started: site-PS4 is not requested
+    info = newTrackedStream();
+    adTypes = new Set(['site', 'popout', 'mobile_web', 'embed']);
+    requested.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(13000), realFetch);
+    assertDeepEq(requested, ['autoplay'], 'midroll: site-PS4 is not requested');
+    await breakEnd(info, 13010);
+
+    // A "midroll" seconds after opening the channel (field logs) counts as the stream-start ad
+    info = newTrackedStream();
+    info.CreatedAt = Date.now() - 5000;
+    requested.length = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(14000), realFetch);
+    assertEq(requested[0], 'site-PS4', 'midroll within the cold-start window: site-PS4 is requested first');
+    assertEq(info.ActiveBackupPlayerType, 'site-PS4', 'midroll within the cold-start window: a clean site-PS4 is committed');
+    assert(logs.some((l) => l.includes('site-PS4 probed first — ad within 90s of the stream start')), 'the cold-start probe is logged');
+    await breakEnd(info, 14010);
+
+    // Opt-out
+    W.SitePs4Backup = false;
+    info = newTrackedStream();
+    requested.length = 0;
+    out = await W.processM3U8(variantUrl, nativePreroll(15000), realFetch);
+    assert(!requested.includes('site-PS4'), 'opt-out: site-PS4 is not requested on a preroll');
+    W.SitePs4Backup = true;
+    await breakEnd(info, 15010);
 }
 
 (async () => {

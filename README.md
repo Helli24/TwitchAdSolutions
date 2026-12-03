@@ -22,7 +22,7 @@
 </p>
 
 > [!NOTE]
-> **Status (2026-11-26):** On Nov 24–25, Twitch served ads on every backup stream vaft can use (the 360p one included), so ad breaks showed a loading circle until they ended. Since Nov 26 it looks normal again: the 360p backup is ad-free and breaks keep playing at 360p. If you still get a loading circle during ads, please [open an issue](https://github.com/Helli24/TwitchAdSolutions/issues/new) with the `[AD DEBUG]` console log.
+> **Status (2026-12-03):** On Nov 24–25, Twitch served ads on every backup stream vaft can use (the 360p one included), so ad breaks showed a loading circle until they ended. Since Dec 2 this is rolling out again for some viewers, mostly for the ad when opening a channel. v68.15.0 tries a stream that was ad-free on exactly that ad (`sitePs4Backup`). If you still get a loading circle during ads, please [open an issue](https://github.com/Helli24/TwitchAdSolutions/issues/new) with the `[AD DEBUG]` console log.
 
 Fork of [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived). The script code is based on [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) v68.5.7 plus the fixes listed below. All update URLs point to this repository.
 
@@ -54,6 +54,7 @@ Remove any older TwitchAdSolutions / vaft userscript first (for example from pix
 | 68.12.2 | **No crash when every stream has ads.** In an ad break where even the 360p stream carried ads, vaft fed the player old video pieces from an earlier break, and the player stopped with Error #2000. Now it waits instead. New last fallback: Twitch's mini-player stream (360p, `pictureByPictureBackup`), tried only when every other stream has ads. |
 | 68.13.0 | **Calm when Twitch puts ads on every stream.** Since Nov 24 Twitch often serves ads on every backup stream (360p and mini-player included). vaft no longer restarts the backup streams on every check (which started a new ad each time), no longer switches between them, and no longer reloads the player when that cannot help. Far fewer requests to Twitch. |
 | 68.14.0 | **A clean full-quality backup is kept** instead of being swapped for 360p two seconds later. New test option `warmBackup` (off by default): a 360p backup kept ready in the background, to find out whether it is ad-free when an ad break starts mid-stream. |
+| 68.15.0 | **Full quality for the ad when opening a channel.** For that ad, vaft first tries the stream as Twitch's PlayStation app gets it (`sitePs4Backup`, from ryanbr), which was ad-free on prerolls while every web stream had ads. Mid-stream ads still use the 360p backup. |
 
 Details for every version are in the [CHANGELOG](CHANGELOG.md). Every version is also published as a [release](https://github.com/Helli24/TwitchAdSolutions/releases) with all scripts, a ZIP bundle and SHA-256 checksums.
 
@@ -108,6 +109,7 @@ Advanced settings (vaft):
 | `twitchAdSolutions_alignBackupSequence` | `true` | Renumber backup playlists onto the live numbering at the switch. *Fork.* |
 | `twitchAdSolutions_unhookedPageReload` | `true` | Allow the one-time page reload when vaft missed Twitch's video worker. *Fork.* |
 | `twitchAdSolutions_untrackedReload` | `true` | Reload the player (at most twice per 10 minutes) when an ad shows up in a playlist vaft does not track. *Fork.* |
+| `twitchAdSolutions_sitePs4Backup` | `true` | On the ad when opening a channel (or within 90 s of it), first try the PlayStation stream (`site` on platform `ps4`, full quality). Not used for mid-stream ads. *Fork, from ryanbr.* |
 | `twitchAdSolutions_warmBackup` | `false` | Test: keep a 360p backup stream warm in the background (playlist only, every 30 s), so it may already be ad-free when an ad break starts mid-stream. *Fork.* |
 | `twitchAdSolutions_keepBackupSessions` | `true` | Keep a backup stream that currently shows ads instead of requesting a new one on every check (a new one starts with its own ad). *Fork.* |
 | `twitchAdSolutions_pictureByPictureBackup` | `true` | When every other backup stream carries ads, also try Twitch's mini-player stream (360p) as the last one. *Fork.* |

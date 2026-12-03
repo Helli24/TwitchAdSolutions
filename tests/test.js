@@ -661,6 +661,14 @@ function mainTests(format) {
     assertDeepEq(loadingCircle(false), [[false, true, 'early']], 'a stalled player during an ad break is reloaded after 3s');
     assertDeepEq(loadingCircle(true), [], 'no reload while every backup type carries ads');
 
+    section('ad-block banner text (68.15.1)');
+    const bannerCtx = format.loadMain(['adblockBannerText'], {});
+    assertEq(bannerCtx.adblockBannerText({ hasAds: true, isMidroll: true, activeBackupPlayerType: 'autoplay' }), 'Blocking midroll ads (autoplay)', 'a clean backup: the usual text');
+    assertEq(bannerCtx.adblockBannerText({ hasAds: true, isMidroll: false, isStrippingAdSegments: true, activeBackupPlayerType: null }), 'Blocking ads (stripping)', 'stripping without a backup: the usual text');
+    const adLadenText = bannerCtx.adblockBannerText({ hasAds: true, isMidroll: false, activeBackupPlayerType: 'embed', allBackupsAdLaden: true });
+    assert(adLadenText.startsWith('Blocking ads — Twitch has ads on every stream right now'), 'every backup type ad-laden: the banner explains the black picture');
+    assert(!adLadenText.includes('(embed)'), 'every backup type ad-laden: no backup type name');
+
     section('trackUserMuteIntent');
     class HTMLVideoElement {}
     const playerVideo = new HTMLVideoElement();

@@ -16,23 +16,15 @@ Functions serialized via `.toString()` into the Web Worker blob CANNOT reference
 
 Synced pairs (same logic, different format):
 - `vaft/vaft.user.js` + `vaft/vaft-ublock-origin.js`
-- `video-swap-new/video-swap-new.user.js` + `video-swap-new/video-swap-new-ublock-origin.js`
-- `strip/strip.user.js` (standalone)
+- `vaft/twitch-brave-fix.user.js` + `vaft/twitch-brave-fix-ublock-origin.js` (Brave companion; the uBlock variant cannot retry via GM_xmlHttpRequest)
+
+`video-swap-new` and `strip` were removed in Dec 2026 (unmaintained here, a few downloads); they remain available from ryanbr.
 
 uBlock files have `twitch-videoad.js text/javascript` as line 1 (not valid JS — uBlock resource header).
 
-## Naming Differences
-
-| | vaft | video-swap-new | strip |
-|---|---|---|---|
-| Signifiers | `AdSignifiers` | `AD_SIGNIFIERS` | N/A |
-| URL patterns | `AdSegmentURLPatterns` | `AD_SEGMENT_URL_PATTERNS` | N/A |
-| Player type | `ForceAccessTokenPlayerType` | `OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE` | `ForceAccessTokenPlayerType` (default `site`) |
-| Reload after ad | `ReloadPlayerAfterAd` | `ReloadPlayerAfterAd` | `ReloadPlayerAfterAds` |
-
 ## Versions
 
-Bump `@version` (userscript header) and `ourTwitchAdSolutionsVersion` together for functional changes. Current: vaft 68.15.0/114, video-swap-new 1.87/55, strip 1.10/27.
+Bump `@version` (userscript header) and `ourTwitchAdSolutionsVersion` together for functional changes. Current: vaft 68.15.0/114, twitch-brave-fix 1.3.1/5.
 
 ## localStorage Config
 
@@ -88,7 +80,7 @@ All read at init, injected into worker blob:
 - **All backups ad-laden** — when no probed type is clean, the post-loop last resort keeps the active backup type (`activeResortM3u8`) or takes the last other ad-laden type, never picture-by-picture; an ad-laden commit is never pinned and logs `Ad-laden backup committed`. `streamInfo.AllBackupsAdLaden` (cleared by a clean commit and at break end) skips the worker's early reload and, via `allBackupsAdLaden` on `UpdateAdBlockBanner` → `playerBufferState.allBackupsAdLaden`, the main thread's loading-circle reload. In the post-reload minimal-requests window an unchecked ad-laden playlist is only committed when no backup is active yet. A clean active backup (`ActiveBackupWasClean`) is moved to the front of `playerTypesToTry` (after all other reorders) so it is kept while clean.
 - **Recovery segments** — `stripAdSegments` caches the last 6 live segments (`RecoverySegments`, `RecoveryStartSeq`, fill time `RecoverySegmentsAt`) and appends them when a poll is all-stripped. The cache is emptied at break end, and a cache older than `RecoverySegmentsMaxAgeMs` (30s) is dropped instead of replayed: field log v110 replayed segments from a break 4.7 h earlier → HTTP 403 → Error #2000.
 - **Stale player ref** — `playerForMonitoringBuffering = null` on reload to force re-acquisition.
-- **StreamInfo factory** — `createStreamInfo()` declares all fields up-front (59 fields vaft, 31 fields video-swap-new). Serialized into worker blob.
+- **StreamInfo factory** — `createStreamInfo()` declares all fields up-front (59 fields). Serialized into worker blob.
 
 ## Debug Logging
 
@@ -96,7 +88,7 @@ All logs use `[AD DEBUG]` prefix. Logs in `.toString()` functions must use `cons
 
 ## Releases
 
-`.github/workflows/release.yml` runs on every push to master that touches `vaft/`, `video-swap-new/` or `strip/` (and manually). If vaft's `@version` has no tag yet it rewrites the README permalinks, commits `vX.Y.Z`, tags it (commit and tag in one atomic push) and publishes a GitHub release via the `gh` CLI with the scripts, a ZIP and `SHA256SUMS` as assets and only that version's CHANGELOG section as notes. Already tagged versions are skipped (a manual run re-attaches assets). So: bump `@version` and add a `## vX.Y.Z (date)` CHANGELOG section in the same PR. The README install link uses `releases/latest/download/vaft.user.js` (counted by the downloads badge); `@updateURL` stays on raw master.
+`.github/workflows/release.yml` runs on every push to master that touches `vaft/` (and manually). If vaft's `@version` has no tag yet it rewrites the README permalinks, commits `vX.Y.Z`, tags it (commit and tag in one atomic push) and publishes a GitHub release via the `gh` CLI with the scripts, a ZIP and `SHA256SUMS` as assets and only that version's CHANGELOG section as notes. Already tagged versions are skipped (a manual run re-attaches assets). So: bump `@version` and add a `## vX.Y.Z (date)` CHANGELOG section in the same PR. The README install link uses `releases/latest/download/vaft.user.js` (counted by the downloads badge); `@updateURL` stays on raw master.
 
 ## Docs
 
@@ -107,15 +99,14 @@ All logs use `[AD DEBUG]` prefix. Logs in `.toString()` functions must use `cons
 
 `npm ci` once, then:
 - `npm test` — unit tests. `tests/scripts.js` parses `vaft/vaft.user.js` and `vaft/vaft-ublock-origin.js` with acorn, extracts declarations from the IIFE body by name and evaluates them in a `vm` context (worker functions after `declareOptions(globalThis)`, like the blob; main-thread functions with mocked globals). Every suite runs against both formats. Never copy script functions into tests; add the name to the `loadWorker`/`loadMain` call instead. New fork logic should live in a named function so it can be tested this way.
-- `npm run syntax` — `tests/syntax.js` parses all seven shipped scripts with acorn (uBlock files without their header line). Add new script files to its lists.
+- `npm run syntax` — `tests/syntax.js` parses all four shipped scripts with acorn (uBlock files without their header line). Add new script files to its lists.
 - `npm test` also compares the code tokens of `vaft.user.js` and `vaft-ublock-origin.js` (`findPairDifferences()` in `tests/scripts.js`): a change made to only one of the two fails. Known upstream differences (host check line, comments, two log strings) are listed there.
 
-GitHub Actions (`validate.yml`) runs both on every push/PR touching `.js` or `package*.json`; the release workflow runs them before tagging. `tests/benchmark.js` still uses copied historical implementations and is not part of CI.
+GitHub Actions (`validate.yml`) runs both on every push/PR touching `.js` or `package*.json`; the release workflow runs them before tagging.
 
 ## Backup Player Types
 
-- **vaft**: `embed`, `site`, `popout`, `mobile_web` (autoplay removed — gets stuck in loading circle on transition back)
-- **video-swap-new**: `embed`, `popout`, `mobile_web` (autoplay + picture-by-picture removed)
+- `BackupPlayerTypes` (in this order): `site`, `popout`, `mobile_web`, `embed`. `processM3U8` appends `autoplay` (360p) and `picture-by-picture` (PreferLowQualityBackup / LowQualityFirst, see the localStorage options for the reorders) and prepends `site-PS4` on prerolls and cold-start ads (SitePs4Backup).
 
 ## Ad Overlay Hiding
 

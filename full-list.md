@@ -37,13 +37,8 @@
 - `vaft` - [userscript](https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js)
   - Attempts to get a clean stream as fast as it can.
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found).
-- `video-swap-new` - [userscript](https://github.com/Helli24/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js)
-  - Attempts to get a clean stream (low resolution).
-  - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found).
-  - Not recommended, `vaft` is a better script.
-- `strip` - [userscript](https://github.com/Helli24/TwitchAdSolutions/raw/master/strip/strip.user.js)
-  - Strips ad segments (no playback until ad-free stream is found).
-  - Not recommended, `vaft` is a better script.
+- `video-swap-new`, `strip` - [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions)
+  - Older approaches (low-resolution backup / stripping ad segments). Not recommended, `vaft` is a better script.
 
 ## Applications / third party websites
 - `streamlink` - [code](https://github.com/streamlink/streamlink) / [website](https://streamlink.github.io/streamlink-twitch-gui/)

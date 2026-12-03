@@ -55,8 +55,9 @@ Every version is described in the [CHANGELOG](CHANGELOG.md) and published as a [
 | Script | Userscript | uBlock Origin | Notes |
 |---|---|---|---|
 | **vaft** | [install](https://github.com/Helli24/TwitchAdSolutions/releases/latest/download/vaft.user.js) | [resource](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [permalink](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/da8a3bc2e3a40cf128c6d16dab05b5cf566e0a26/vaft/vaft-ublock-origin.js) | Recommended. Swaps to an ad-free backup stream during ad breaks; the fork changes above apply to vaft only. |
-| video-swap-new | [install](https://github.com/Helli24/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js) | [resource](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/video-swap-new/video-swap-new-ublock-origin.js) / [permalink](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/da8a3bc2e3a40cf128c6d16dab05b5cf566e0a26/video-swap-new/video-swap-new-ublock-origin.js) | Older approach, not recommended. |
 | twitch-brave-fix | [install](https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/twitch-brave-fix.user.js) | [resource](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/twitch-brave-fix-ublock-origin.js) | Companion for Brave only, if Twitch rejects requests because of Brave's fingerprint protection. |
+
+The older `video-swap-new` and `strip` scripts are no longer shipped here (since December 2026); they are still available from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions).
 
 ### uBlock Origin
 
@@ -83,7 +84,7 @@ Then reload the page. All settings and how to reset them: [CONFIGURATION.md](CON
 - Open the console (F12), type `AD DEBUG` into the filter and reload the page. See [DEBUG.md](DEBUG.md) for what the lines mean.
 - **Ads play although vaft is installed:** check for `Worker intercepted` after `vaft … loading`. If it is missing, see step 3 of [Install](#install).
 - **An ad plays although `Worker intercepted` is there:** vaft logs `Ad watchdog —` lines whenever Twitch shows its ad label or countdown, and `Untracked media playlist` when a playlist bypasses its filter. Include these lines in the issue.
-- More known issues: [issues.md](issues.md).
+- Known limits (mobile site, long black screen after ads): [DEBUG.md](DEBUG.md#known-limits).
 - Still not working? [Open an issue](https://github.com/Helli24/TwitchAdSolutions/issues/new?template=bug_report.yml) with the `[AD DEBUG]` console lines.
 
 ### Known extension conflicts

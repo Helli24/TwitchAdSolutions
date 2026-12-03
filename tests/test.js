@@ -850,7 +850,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -1041,6 +1041,47 @@ async function backupTests(format) {
     assertEq(requested.length, 12, 'opt-out: every poll requests a new token per type');
     W.KeepBackupSessions = true;
     await breakEnd(info, 7010);
+
+    section('staggered backup sessions (68.16.0)');
+    // Field log #36 (v116): on a 130s midroll every 60s all six ad-laden sessions were replaced, each new one with its own ad
+    assertEq(W.StaggeredBackupSessions, true, 'on by default');
+    assertDeepEq([...W.WholeBreakSessionTypes], ['autoplay', 'picture-by-picture'], 'autoplay and picture-by-picture keep their session for the whole midroll');
+    const keepNow = Date.now();
+    const keepInfo = (over) => Object.assign(W.createStreamInfo('chan', '', ''), { IsMidroll: true, CreatedAt: keepNow - 600000, AdBreakStartedAt: keepNow - 62000 }, over);
+    const adsFor = (ms) => ({ autoplay: keepNow - ms, site: keepNow - ms, 'picture-by-picture': keepNow - ms });
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(30000) }), 'site', keepNow), true, 'under 60s of ads every session is kept');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000) }), 'site', keepNow), false, 'midroll, 61s of ads: site is replaced');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000) }), 'autoplay', keepNow), true, 'midroll, 61s of ads: autoplay is kept');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000) }), 'picture-by-picture', keepNow), true, 'midroll, 61s of ads: picture-by-picture is kept');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ IsMidroll: false, BackupSessionAdSince: adsFor(61000) }), 'autoplay', keepNow), false, 'preroll: autoplay is replaced after 60s as before');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ CreatedAt: keepNow - 80000, BackupSessionAdSince: adsFor(61000) }), 'autoplay', keepNow), false, 'midroll within the cold-start window: replaced after 60s as before');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(70000) }), 'autoplay', keepNow), false, 'ads since before this break: replaced');
+    W.StaggeredBackupSessions = false;
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000) }), 'autoplay', keepNow), false, 'opt-out: autoplay is replaced after 60s');
+    W.StaggeredBackupSessions = true;
+    W.KeepBackupSessions = false;
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(1000) }), 'autoplay', keepNow), false, 'KeepBackupSessions off: nothing is kept');
+    W.KeepBackupSessions = true;
+    // The real processM3U8 through the field case
+    info = newTrackedStream();
+    adTypes = new Set([...allSourceTypes, 'picture-by-picture']);
+    await W.processM3U8(variantUrl, nativeAds(7500), realFetch);
+    info.AdBreakStartedAt = Date.now() - 62000;
+    for (const type of Object.keys(info.BackupSessionAdSince)) {
+        info.BackupSessionAdSince[type] = Date.now() - 61000;
+    }
+    requested.length = 0;
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(7501), realFetch);
+    assertDeepEq([...requested].sort(), ['embed', 'mobile_web', 'popout', 'site'], 'midroll, every type ad-laden for 61s: only the four Source types get a new session');
+    assertEq(logs.filter((l) => l.includes('kept past 60s of ads')).length, 1, 'keeping past 60s is logged once per break');
+    adTypes = new Set(['site', 'popout', 'mobile_web', 'embed', 'picture-by-picture']);
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(7502), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'the kept autoplay session turns clean and is committed');
+    assert(logs.some((l) => /Backup session \(autoplay\) became clean after \d+s of ads/.test(l)), 'its recovery is logged');
+    await breakEnd(info, 7510);
+    assertEq(info.LoggedWholeBreakKeepThisBreak, false, 'break end re-arms the log');
 
     section('clean active backup and warm backup (68.14.0)');
     // Field log (v112): clean site committed, then autoplay 2s later because autoplay is probed first

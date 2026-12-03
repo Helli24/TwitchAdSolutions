@@ -54,6 +54,7 @@ At the ad when a channel is opened, vaft first tries a full-quality stream (68.1
 | Console message | Meaning |
 |---|---|
 | `Ad-laden backup committed (…)` / `All backup player types ad-laden` | Twitch put ads on every backup stream. vaft strips the ad segments; the picture stays black until an ad-free stream is found or the break ends (the player banner says so). |
+| `Backup session (…) replaced after …` / `New backup session (…) after the replacement: …` / `Backup session (…) became clean after …` | What happened to the backup streams while every one carried ads: when vaft replaced one, whether the new one was ad-free, and how long a kept one took to become ad-free. |
 | `No ad-free backup stream found — ads may leak` | No backup stream could be used at all. |
 | `Ad watchdog —` | Twitch showed its ad label or countdown. The following lines describe where the ad came from. Include all of them. |
 | `Untracked media playlist` | A playlist bypassed vaft's filter. |

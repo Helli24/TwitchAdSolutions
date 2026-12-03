@@ -1001,7 +1001,9 @@ async function backupTests(format) {
     assert(!logs.some((l) => l.includes('last-resort fallback')), 'keeping the active type logs nothing');
     // A kept session's own preroll ends: it is used without a new token
     adTypes = new Set(['site', 'popout', 'mobile_web', 'embed', 'picture-by-picture']);
+    logs.length = 0;
     out = await W.processM3U8(variantUrl, nativeAds(6003), realFetch);
+    assert(logs.some((l) => /Backup session \(autoplay\) became clean after \d+s of ads \(session \d+s old\)/.test(l)), '68.15.2: a kept session turning clean is logged with its ad time and age');
     assertEq(requested.length, 0, 'the kept autoplay session turns clean: still no new access token');
     assertEq(info.ActiveBackupPlayerType, 'autoplay', 'the now clean autoplay session is committed');
     assert(out.includes('autoplay.backup.invalid/live-'), 'the player gets its live segments');
@@ -1013,8 +1015,12 @@ async function backupTests(format) {
         info.BackupSessionAdSince[type] = Date.now() - W.BackupSessionMaxAdAgeMs - 1000;
     }
     requested.length = 0;
+    logs.length = 0;
     await W.processM3U8(variantUrl, nativeAds(6004), realFetch);
     assertEq(requested.length, 6, 'sessions that carried ads for longer than BackupSessionMaxAdAgeMs get a new token');
+    assertEq(logs.filter((l) => /Backup session \(\S+\) replaced after 61s of ads/.test(l)).length, 6, '68.15.2: every replacement is logged with the ad time');
+    assert(logs.some((l) => l.includes('New backup session (autoplay) after the replacement: has ads too')), "68.15.2: the new session's first playlist is logged");
+    assertEq(Object.keys(info.BackupSessionReplacedAt).length, 0, 'the replacement marker is cleared by the first playlist of the new session');
     assertEq(W.BackupSessionMaxAdAgeMs, 60000, 'an ad-laden session is kept for up to 60s');
     // Post-reload minimal-requests window: an ad-laden first type no longer replaces the active backup
     info.ActiveBackupPlayerType = 'embed';
@@ -1022,8 +1028,10 @@ async function backupTests(format) {
     await W.processM3U8(variantUrl, nativeAds(6005), realFetch);
     assertEq(info.ActiveBackupPlayerType, 'embed', 'right after a reload the ad-laden autoplay does not replace the active backup');
     info.LastPlayerReload = 0;
+    info.BackupSessionReplacedAt.embed = Date.now();
     await breakEnd(info, 6010);
     assertEq(info.AllBackupsAdLaden, false, 'break end clears the mark');
+    assertEq(Object.keys(info.BackupSessionReplacedAt).length, 0, 'break end clears pending replacement markers');
     // Opt-out: a new token per type on every poll, as before 68.13.0
     W.KeepBackupSessions = false;
     info = newTrackedStream();

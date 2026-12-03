@@ -1,3 +1,11 @@
+## v68.15.2 (2026-12-03)
+
+### Added
+- **Backup session diagnostics** — field log (#36): a midroll where every backup type carried ads stayed black for the whole 142 s break, and the log could not show whether vaft replaced the ad-laden backup sessions after 60 s or whether a new session ever turned clean. New `[AD DEBUG]` lines: `Backup session (type) replaced after Ns of ads (session Ms old) — requesting a new session`, `New backup session (type) after the replacement: clean` / `has ads too (its own preroll)`, and `Backup session (type) became clean after Ns of ads (session Ms old)`. Logging only, no change in behaviour; they will show whether the 60 s replacement time (`BackupSessionMaxAdAgeMs`) fits. vaft only
+
+### Tests
+- 685 checks: the three new log lines, the replacement marker cleared by the new session's first playlist and at break end (each checked by reverting it).
+
 ## v68.15.1 (2026-12-03)
 
 ### Changed

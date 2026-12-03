@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.14.0
+// @version      68.15.0
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 113;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 114;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -135,6 +135,8 @@
         scope.BackupSessionMaxAdAgeMs = 60000;// Fork: an ad-laden backup session younger than this is kept (its preroll can still run out); an older one is replaced by a new access token
         scope.WarmBackup = false;// Fork, opt-in test: keep one 360p (autoplay) backup session alive in the background so its own preroll is over when a midroll starts. Enable: twitchAdSolutions_warmBackup=true
         scope.WarmBackupPollMs = 30000;// Fork: how often the warm backup session's playlist is fetched (text only)
+        scope.SitePs4Backup = true;// Fork default (from ryanbr v68.5.23): on a preroll or an ad within ColdStartWindowMs of the stream session's start, probe 'site' on platform ps4 first (full quality). Measured clean on prerolls (twizen 41/41, ryanbr 2/2); dirty on midrolls, so it is not probed there. Opt-out: twitchAdSolutions_sitePs4Backup=false
+        scope.ColdStartWindowMs = 90000;// Fork: an ad this soon after the stream session started counts as the stream-start ad even when Twitch labels it MIDROLL (field logs: 'midroll' 2-5s after opening a channel)
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
         scope.UntrackedAdReloadGaveUpAt = 0;// planUntrackedAdReload: last "giving up" log
@@ -180,6 +182,7 @@
             // Identity / lifecycle
             ChannelName: channelName,
             LastSeenAt: Date.now(),
+            CreatedAt: Date.now(),// Fork: stream session start, for the cold-start window of the site-PS4 backup
             EncodingsM3U8: encodingsM3u8,
             UsherParams: usherParams,
             // Resolutions / URL map
@@ -223,6 +226,7 @@
             WarmBackupState: null,// Fork (WarmBackup): { busy, lastPollAt, clean } of the background autoplay session
             LoggedWarmAdsThisBreak: false,
             LoggedWarmCleanThisBreak: false,
+            LoggedSitePs4ThisBreak: false,
             ActiveBackupPlayerType: null,
             PinnedBackupPlayerType: null,
             LastCommittedBackupPlayerType: null,
@@ -405,6 +409,7 @@
                     ${noteUntrackedPlaylist.toString()}
                     ${planUntrackedAdReload.toString()}
                     ${warmBackupSession.toString()}
+                    ${parseBackupCandidate.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
@@ -435,6 +440,7 @@
                     PictureByPictureBackup = ${PictureByPictureBackup};
                     KeepBackupSessions = ${KeepBackupSessions};
                     WarmBackup = ${WarmBackup};
+                    SitePs4Backup = ${SitePs4Backup};
                     BackupSwapFirst = ${BackupSwapFirst};
                     DisableAdSpoofing = ${DisableAdSpoofing};
                     SoftReloadNoStrip = ${SoftReloadNoStrip};
@@ -1335,7 +1341,13 @@
         }
         return 'unknown';
     }
-    function getStreamUrlForResolution(encodingsM3u8, resolutionInfo) {
+    // Fork: sameCodecOnly (platform-suffixed backups such as site-PS4, whose master comes from another platform):
+    // skip variants of a known different codec family (an HEVC rendition fed to an AVC player is Error #4000) and
+    // match the VIDEO group name ("chunked" = Source, however it is labelled) before the closest area. Falls back
+    // to the unfiltered choice when nothing of the same family exists. Other callers are unchanged.
+    function getStreamUrlForResolution(encodingsM3u8, resolutionInfo, sameCodecOnly) {
+        const targetFamily = sameCodecOnly ? videoCodecFamily(resolutionInfo.Codecs) : 'unknown';
+        let videoNameUrl = null;
         const encodingsLines = encodingsM3u8.split(/\r?\n/);
         const [targetWidth, targetHeight] = resolutionInfo.Resolution.split('x').map(Number);
         let matchedResolutionUrl = null;
@@ -1353,6 +1365,15 @@
                 const attributes = parseAttributes(encodingsLines[i]);
                 const resolution = attributes['RESOLUTION'];
                 const frameRate = attributes['FRAME-RATE'];
+                if (resolution && targetFamily !== 'unknown') {
+                    const family = videoCodecFamily(attributes['CODECS']);
+                    if (family !== 'unknown' && family !== targetFamily) {
+                        continue;
+                    }
+                }
+                if (resolution && sameCodecOnly && !videoNameUrl && resolutionInfo.Video && attributes['VIDEO'] === resolutionInfo.Video) {
+                    videoNameUrl = encodingsLines[i + 1];
+                }
                 if (resolution) {
                     if (resolution == resolutionInfo.Resolution && (!matchedResolutionUrl || (!matchedFrameRate && frameRate == resolutionInfo.FrameRate))) {
                         matchedResolutionUrl = encodingsLines[i + 1];
@@ -1369,6 +1390,12 @@
                     }
                 }
             }
+        }
+        if (sameCodecOnly && videoNameUrl && !matchedResolutionUrl) {
+            return videoNameUrl;
+        }
+        if (sameCodecOnly && !closestResolutionUrl) {
+            return getStreamUrlForResolution(encodingsM3u8, resolutionInfo, false);
         }
         return closestResolutionUrl;
     }
@@ -1792,6 +1819,18 @@
                     console.log('[AD DEBUG] LowQualityFirst — probing autoplay (360p) before Source types');
                 }
             }
+            // Fork (SitePs4Backup): on a preroll, or an ad within ColdStartWindowMs of the stream session's start
+            // (Twitch often labels that one MIDROLL), probe 'site-PS4' first: full quality if Twitch serves it
+            // without the break. Not on other midrolls, where it was dirty (ryanbr 3/3, twizen), and not in the
+            // post-reload minimal-requests window, where the first probe may be committed unchecked.
+            const sitePs4ColdStart = !streamInfo.IsMidroll || (Date.now() - (streamInfo.CreatedAt || 0)) < ColdStartWindowMs;
+            if (SitePs4Backup && sitePs4ColdStart && !isDoingMinimalRequests && !playerTypesToTry.includes('site-PS4')) {
+                playerTypesToTry.unshift('site-PS4');
+                if (!streamInfo.LoggedSitePs4ThisBreak) {
+                    streamInfo.LoggedSitePs4ThisBreak = true;
+                    console.log('[AD DEBUG] site-PS4 probed first — ' + (streamInfo.IsMidroll ? 'ad within ' + Math.round(ColdStartWindowMs / 1000) + 's of the stream start' : 'preroll'));
+                }
+            }
             // Real-time contamination reorder: on poll 2+ of a break, move types that were
             // already logged as ad-laden earlier in the same break to the end of iteration.
             // Lets untried/clean types (typically autoplay on SSAI-heavy channels like warn)
@@ -1869,6 +1908,10 @@
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                                 urlInfo.searchParams.set('sig', spat.signature);
                                 urlInfo.searchParams.set('token', spat.value);
+                                // A platform-suffixed candidate also sets the usher player_type (twizen measured the pair)
+                                if (parseBackupCandidate(realPlayerType).hasPlatformSuffix) {
+                                    urlInfo.searchParams.set('player_type', parseBackupCandidate(realPlayerType).playerType);
+                                }
                                 const encodingsM3u8Response = await realFetch(urlInfo.href);
                                 if (encodingsM3u8Response.status === 200) {
                                     encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = await encodingsM3u8Response.text();
@@ -1903,7 +1946,7 @@
                     }
                     if (encodingsM3u8) {
                         try {
-                            const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
+                            const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, parseBackupCandidate(realPlayerType).hasPlatformSuffix);
                             const streamM3u8Response = await realFetch(streamM3u8Url);
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = await streamM3u8Response.text();
@@ -2096,7 +2139,7 @@
                     // different ad-laden Source type at the new last position instead — user
                     // gets a Source-tier ad-marked backup (strip+recovery path engages,
                     // freezes likely) instead of the intended 360p clean autoplay backup.
-                    if (!backupHasAds && ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && backupPlayerType !== 'picture-by-picture') || sourceQualityTypes.includes(backupPlayerType))) {
+                    if (!backupHasAds && ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && backupPlayerType !== 'picture-by-picture' && backupPlayerType !== 'site-PS4') || sourceQualityTypes.includes(backupPlayerType))) {
                         streamInfo.PinnedBackupPlayerType = backupPlayerType;
                     }
                     console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}`);
@@ -2122,6 +2165,8 @@
                             // Full probe just ran — reset re-probe counter (we just tested Source-tier)
                             streamInfo.FastAutoplayConsecutive = 0;
                         }
+                    } else if (backupPlayerType === 'site-PS4') {
+                        console.log('[AD DEBUG] site-PS4 backup committed — full quality, clean on ' + (streamInfo.IsMidroll ? 'a stream-start ad' : 'a preroll'));
                     } else if (backupPlayerType === 'picture-by-picture') {
                         // Not a Source-tier win: leave the fast-autoplay state as it is
                         console.log('[AD DEBUG] Picture-by-picture backup committed — 360p, every other type (' + (streamInfo.LoggedBackupAdsByType ? [...streamInfo.LoggedBackupAdsByType].filter((t) => t !== 'picture-by-picture').join(', ') : 'none') + ') carried ads');
@@ -2259,6 +2304,7 @@
                 streamInfo.ActiveBackupWasClean = false;
                 streamInfo.LoggedWarmAdsThisBreak = false;
                 streamInfo.LoggedWarmCleanThisBreak = false;
+                streamInfo.LoggedSitePs4ThisBreak = false;
                 // Fork: recovery segments belong to this break; a later break must not replay them
                 streamInfo.RecoverySegments = [];
                 streamInfo.RecoveryStartSeq = undefined;
@@ -2374,7 +2420,28 @@
             }));
     }
     // Request a playback access token from Twitch GQL using the given player type
-    function getAccessToken(channelName, playerType) {
+    // Fork (site-PS4, from ryanbr v68.5.21-68.5.23): split a backup candidate into the (playerType, platform)
+    // pair Twitch expects. A candidate may carry a platform suffix, e.g. 'site-PS4': chardido/twizen-adblock
+    // measured 'site' on platform ps4 clean at full quality on 41 of 41 channels with active prerolls
+    // (2026-11-26) while every web form received the break. Shared by the token request and the usher URL so
+    // both agree, which is how that measurement was taken. Worker-serialized.
+    function parseBackupCandidate(candidate) {
+        const raw = String(candidate || '');
+        let playerType = raw;
+        let platform = raw === 'autoplay' ? 'android' : 'web';
+        const dash = raw.lastIndexOf('-');
+        if (dash > 0) {
+            const suffix = raw.slice(dash + 1).toLowerCase();
+            if (suffix === 'ps4' || suffix === 'ps5' || suffix === 'android' || suffix === 'ios' || suffix === 'web') {
+                platform = suffix;
+                playerType = raw.slice(0, dash);
+            }
+        }
+        return { playerType: playerType, platform: platform, hasPlatformSuffix: playerType !== raw };
+    }
+    function getAccessToken(channelName, candidate) {
+        const parsed = parseBackupCandidate(candidate);
+        const playerType = parsed.playerType;
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: {
@@ -2383,7 +2450,7 @@
                 isVod: false,
                 vodID: "",
                 playerType: playerType,
-                platform: playerType == 'autoplay' ? 'android' : 'web'
+                platform: parsed.platform
             },
             extensions: {
                 persistedQuery: {
@@ -3986,6 +4053,10 @@
         if (lsUntrackedReload === 'false') {
             UntrackedReload = false;
             console.log('[AD DEBUG] UntrackedReload disabled via localStorage — no player reload when an untracked playlist carries ads');
+        }
+        if (localStorage.getItem('twitchAdSolutions_sitePs4Backup') === 'false') {
+            SitePs4Backup = false;
+            console.log('[AD DEBUG] SitePs4Backup disabled via localStorage — site-PS4 is not probed on prerolls');
         }
         if (localStorage.getItem('twitchAdSolutions_warmBackup') === 'true') {
             WarmBackup = true;

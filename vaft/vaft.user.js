@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.15.1
+// @version      68.15.2
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 115;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 116;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -221,6 +221,7 @@
             BackupSessionStartedAt: Object.create(null),// Fork: per player type, when its cached backup session (access token) was requested
             AllBackupsAdLaden: false,// Fork: the last backup search found no clean type (every probed type carried ads); no early reload while true
             LoggedEarlyReloadSkipThisBreak: false,
+            BackupSessionReplacedAt: Object.create(null),// Fork (diagnostic): per player type, when its ad-laden session was replaced; the next session's first playlist is logged
             BackupSessionAdSince: Object.create(null),// Fork: per player type, since when its kept session has carried ads (cleared when clean)
             ActiveBackupWasClean: false,// Fork: the active backup's last committed playlist was clean; it is probed first on the next poll
             WarmBackupState: null,// Fork (WarmBackup): { busy, lastPollAt, clean } of the background autoplay session
@@ -1954,7 +1955,15 @@
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                     }
+                                    if (streamInfo.BackupSessionReplacedAt[playerType]) {
+                                        console.log('[AD DEBUG] New backup session (' + playerType + ') after the replacement: ' + (hasAdTags(m3u8Text) ? 'has ads too (its own preroll)' : 'clean'));
+                                        delete streamInfo.BackupSessionReplacedAt[playerType];
+                                    }
                                     if (!hasAdTags(m3u8Text) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
+                                        const cleanAfterAdsSince = streamInfo.BackupSessionAdSince[playerType];
+                                        if (cleanAfterAdsSince) {
+                                            console.log('[AD DEBUG] Backup session (' + playerType + ') became clean after ' + Math.round((Date.now() - cleanAfterAdsSince) / 1000) + 's of ads (session ' + Math.round((Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || cleanAfterAdsSince)) / 1000) + 's old)');
+                                        }
                                         delete streamInfo.BackupSessionAdSince[playerType];
                                         if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !hasAdTags(m3u8Text)) {
                                             const prevType = streamInfo.LastCommittedBackupPlayerType;
@@ -2012,6 +2021,10 @@
                                     // (60s of ads in this session, not session age: a warm session started long ago keeps its chance)
                                     if (hasAdTags(m3u8Text) && KeepBackupSessions && Date.now() - streamInfo.BackupSessionAdSince[playerType] < BackupSessionMaxAdAgeMs) {
                                         keepAdLadenSession = true;
+                                    } else if (hasAdTags(m3u8Text) && KeepBackupSessions) {
+                                        // Fork (diagnostic, 68.15.2): field log #36 had no trace of these replacements
+                                        streamInfo.BackupSessionReplacedAt[playerType] = Date.now();
+                                        console.log('[AD DEBUG] Backup session (' + playerType + ') replaced after ' + Math.round((Date.now() - streamInfo.BackupSessionAdSince[playerType]) / 1000) + 's of ads (session ' + Math.round((Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || streamInfo.BackupSessionAdSince[playerType])) / 1000) + 's old) — requesting a new session');
                                     }
                                 }
                             } else {
@@ -2305,6 +2318,7 @@
                 streamInfo.LoggedWarmAdsThisBreak = false;
                 streamInfo.LoggedWarmCleanThisBreak = false;
                 streamInfo.LoggedSitePs4ThisBreak = false;
+                streamInfo.BackupSessionReplacedAt = Object.create(null);
                 // Fork: recovery segments belong to this break; a later break must not replay them
                 streamInfo.RecoverySegments = [];
                 streamInfo.RecoveryStartSeq = undefined;

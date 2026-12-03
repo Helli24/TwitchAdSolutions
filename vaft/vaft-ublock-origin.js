@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 116;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 117;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -125,6 +125,8 @@ twitch-videoad.js text/javascript
         scope.WarmBackupPollMs = 30000;// Fork: how often the warm backup session's playlist is fetched (text only)
         scope.SitePs4Backup = true;// Fork default (from ryanbr v68.5.23): on a preroll or an ad within ColdStartWindowMs of the stream session's start, probe 'site' on platform ps4 first (full quality). Measured clean on prerolls (twizen 41/41, ryanbr 2/2); dirty on midrolls, so it is not probed there. Opt-out: twitchAdSolutions_sitePs4Backup=false
         scope.ColdStartWindowMs = 90000;// Fork: an ad this soon after the stream session started counts as the stream-start ad even when Twitch labels it MIDROLL (field logs: 'midroll' 2-5s after opening a channel)
+        scope.StaggeredBackupSessions = true;// Fork (68.16.0): on a midroll, WholeBreakSessionTypes keep an ad-laden session for the whole break instead of replacing it after BackupSessionMaxAdAgeMs. Opt-out: twitchAdSolutions_staggeredBackupSessions=false
+        scope.WholeBreakSessionTypes = ['autoplay', 'picture-by-picture'];
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
         scope.UntrackedAdReloadGaveUpAt = 0;// planUntrackedAdReload: last "giving up" log
@@ -206,6 +208,7 @@ twitch-videoad.js text/javascript
             LoggedWarmAdsThisBreak: false,
             LoggedWarmCleanThisBreak: false,
             LoggedSitePs4ThisBreak: false,
+            LoggedWholeBreakKeepThisBreak: false,
             ActiveBackupPlayerType: null,
             PinnedBackupPlayerType: null,
             LastCommittedBackupPlayerType: null,
@@ -382,6 +385,7 @@ twitch-videoad.js text/javascript
                     ${planUntrackedAdReload.toString()}
                     ${warmBackupSession.toString()}
                     ${parseBackupCandidate.toString()}
+                    ${shouldKeepAdLadenSession.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
@@ -413,6 +417,7 @@ twitch-videoad.js text/javascript
                     KeepBackupSessions = ${KeepBackupSessions};
                     WarmBackup = ${WarmBackup};
                     SitePs4Backup = ${SitePs4Backup};
+                    StaggeredBackupSessions = ${StaggeredBackupSessions};
                     BackupSwapFirst = ${BackupSwapFirst};
                     DisableAdSpoofing = ${DisableAdSpoofing};
                     SoftReloadNoStrip = ${SoftReloadNoStrip};
@@ -1912,8 +1917,12 @@ twitch-videoad.js text/javascript
                                     }
                                     // Fork (KeepBackupSessions): keep this session; a new token would start a new preroll
                                     // (60s of ads in this session, not session age: a warm session started long ago keeps its chance)
-                                    if (hasAdTags(m3u8Text) && KeepBackupSessions && Date.now() - streamInfo.BackupSessionAdSince[playerType] < BackupSessionMaxAdAgeMs) {
+                                    if (hasAdTags(m3u8Text) && shouldKeepAdLadenSession(streamInfo, playerType, Date.now())) {
                                         keepAdLadenSession = true;
+                                        if (Date.now() - streamInfo.BackupSessionAdSince[playerType] >= BackupSessionMaxAdAgeMs && !streamInfo.LoggedWholeBreakKeepThisBreak) {
+                                            streamInfo.LoggedWholeBreakKeepThisBreak = true;
+                                            console.log('[AD DEBUG] Backup session (' + playerType + ') kept past ' + Math.round(BackupSessionMaxAdAgeMs / 1000) + 's of ads — ' + WholeBreakSessionTypes.join(' and ') + ' keep their session for the whole midroll (StaggeredBackupSessions), the other types are still replaced');
+                                        }
                                     } else if (hasAdTags(m3u8Text) && KeepBackupSessions) {
                                         // Fork (diagnostic, 68.15.2): field log #36 had no trace of these replacements
                                         streamInfo.BackupSessionReplacedAt[playerType] = Date.now();
@@ -2206,6 +2215,7 @@ twitch-videoad.js text/javascript
                 streamInfo.LoggedWarmAdsThisBreak = false;
                 streamInfo.LoggedWarmCleanThisBreak = false;
                 streamInfo.LoggedSitePs4ThisBreak = false;
+                streamInfo.LoggedWholeBreakKeepThisBreak = false;
                 streamInfo.BackupSessionReplacedAt = Object.create(null);
                 // Fork: recovery segments belong to this break; a later break must not replay them
                 streamInfo.RecoverySegments = [];
@@ -2318,6 +2328,24 @@ twitch-videoad.js text/javascript
             }));
     }
     // Request a playback access token from Twitch GQL using the given player type
+    // Fork (68.16.0, StaggeredBackupSessions): decides whether an ad-laden backup session is kept on this poll.
+    // Field log #36 (v116, midroll, 130s): every 60s all six ad-laden sessions were replaced and every new one
+    // started with an ad of its own, so the log could not tell whether a kept session would have turned clean.
+    // On a midroll outside the cold-start window, WholeBreakSessionTypes keep their session for the whole break
+    // (only if its ads started in this break); the other types are still replaced after BackupSessionMaxAdAgeMs.
+    // Prerolls and stream-start ads are unchanged (there a replacement after 60s was clean: field log #36, site-PS4).
+    // Worker-serialized.
+    function shouldKeepAdLadenSession(streamInfo, playerType, now) {
+        if (!KeepBackupSessions) {
+            return false;
+        }
+        const adSince = streamInfo.BackupSessionAdSince[playerType] || now;
+        if (now - adSince < BackupSessionMaxAdAgeMs) {
+            return true;
+        }
+        const coldStart = (now - (streamInfo.CreatedAt || 0)) < ColdStartWindowMs;
+        return !!(StaggeredBackupSessions && streamInfo.IsMidroll && !coldStart && WholeBreakSessionTypes.includes(playerType) && streamInfo.AdBreakStartedAt && adSince >= streamInfo.AdBreakStartedAt);
+    }
     // Fork (site-PS4, from ryanbr v68.5.21-68.5.23): split a backup candidate into the (playerType, platform)
     // pair Twitch expects. A candidate may carry a platform suffix, e.g. 'site-PS4': chardido/twizen-adblock
     // measured 'site' on platform ps4 clean at full quality on 41 of 41 channels with active prerolls
@@ -3918,6 +3946,10 @@ twitch-videoad.js text/javascript
         if (lsUntrackedReload === 'false') {
             UntrackedReload = false;
             console.log('[AD DEBUG] UntrackedReload disabled via localStorage — no player reload when an untracked playlist carries ads');
+        }
+        if (localStorage.getItem('twitchAdSolutions_staggeredBackupSessions') === 'false') {
+            StaggeredBackupSessions = false;
+            console.log('[AD DEBUG] StaggeredBackupSessions disabled via localStorage — every ad-laden backup session is replaced after ' + Math.round(BackupSessionMaxAdAgeMs / 1000) + 's of ads');
         }
         if (localStorage.getItem('twitchAdSolutions_sitePs4Backup') === 'false') {
             SitePs4Backup = false;

@@ -1,3 +1,11 @@
+## v68.15.1 (2026-12-03)
+
+### Changed
+- **The banner explains the black picture** — field log (#36, Brave): at a preroll every backup type including site-PS4 carried ads, so the player stayed black for ~60 s until a fresh site-PS4 session was clean, while the banner only said `Blocking ads (embed)`. While every backup type carries ads, the banner now reads `Blocking ads — Twitch has ads on every stream right now. Waiting for an ad-free one; this can take as long as the ad break.` (`adblockBannerText()`). `twitchAdSolutions_hideAdOverlay=true` still hides it. vaft only
+
+### Tests
+- 675 checks: the banner text for a clean backup, for stripping without a backup and for an all-ad-laden break (checked by reverting the change).
+
 ## v68.15.0 (2026-12-03)
 
 Since Dec 2, Twitch is again rolling out ads on every web backup stream at the ad that plays when a channel is opened (Purple and TTV-AB users report the same). This release adds a backup that was measured clean on exactly that ad, at full quality.

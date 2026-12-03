@@ -9,8 +9,6 @@ on:
       - master
     paths:
       - "vaft/**"
-      - "video-swap-new/**"
-      - "strip/**"
 
 concurrency:
   group: release
@@ -99,9 +97,7 @@ jobs:
       run: |
         mkdir -p "$RUNNER_TEMP/dist"
         cp vaft/vaft.user.js vaft/vaft-ublock-origin.js \
-           vaft/twitch-brave-fix.user.js vaft/twitch-brave-fix-ublock-origin.js \
-           video-swap-new/video-swap-new.user.js video-swap-new/video-swap-new-ublock-origin.js \
-           strip/strip.user.js "$RUNNER_TEMP/dist/"
+           vaft/twitch-brave-fix.user.js vaft/twitch-brave-fix-ublock-origin.js "$RUNNER_TEMP/dist/"
         cd "$RUNNER_TEMP/dist"
         zip -q "TwitchAdSolutions-v${VERSION}.zip" *.js
         sha256sum *.js *.zip > SHA256SUMS

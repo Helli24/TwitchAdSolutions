@@ -353,7 +353,7 @@ function workerTests(format) {
 // ============================================================
 // Main-thread functions
 // ============================================================
-function mainTests(format) {
+async function mainTests(format) {
     section('isValidWorker');
     const M = format.loadMain(['workerStringConflicts', 'workerStringReinsert', 'isValidWorker'], {});
     assert(M.isValidWorker({ toString: () => 'function Worker() { /* twitch worker */ }' }) === false, 'rejects worker with twitch conflict');
@@ -668,6 +668,48 @@ function mainTests(format) {
     const adLadenText = bannerCtx.adblockBannerText({ hasAds: true, isMidroll: false, activeBackupPlayerType: 'embed', allBackupsAdLaden: true });
     assert(adLadenText.startsWith('Blocking ads — Twitch has ads on every stream right now'), 'every backup type ad-laden: the banner explains the black picture');
     assert(!adLadenText.includes('(embed)'), 'every backup type ad-laden: no backup type name');
+
+    section('update notice (68.16.1)');
+    const upd = format.loadMain(['updateNoticeFor'], {});
+    assertEq(upd.updateNoticeFor({ internal: 118, version: '68.16.1' }, 118), null, 'same version: no notice');
+    assertEq(upd.updateNoticeFor({ internal: 117 }, 118), null, 'older version (cache from before an update): no notice');
+    assertEq(upd.updateNoticeFor({ internal: NaN }, 118), null, 'broken version file: no notice');
+    assertEq(upd.updateNoticeFor(null, 118), null, 'no data: no notice');
+    const notice = upd.updateNoticeFor({ internal: 119, version: '68.17.0' }, 118);
+    assert(notice && notice.startsWith('[AD DEBUG] Update available: vaft v119 (68.17.0) — this is v118.'), 'newer version: the notice names both versions');
+    assert(notice && notice.includes('#updating-the-ublock-origin-version'), 'the notice links the uBlock update steps');
+    const runUpdateCheck = async (stored, fetchResult) => {
+        const store = Object.assign({}, stored);
+        const logs = [];
+        const fetches = [];
+        const ctx = format.loadMain(['UpdateCheckUrl', 'UpdateCheckIntervalMs', 'UpdateCheckCacheKey', 'updateNoticeFor', 'checkForUpdate'], {
+            console: { log: (m) => logs.push(String(m)) },
+            localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
+            window: { realFetch: async (url, options) => { fetches.push({ url, options }); if (fetchResult instanceof Error) throw fetchResult; return fetchResult; } },
+            ourTwitchAdSolutionsVersion: 118
+        });
+        await ctx.checkForUpdate();
+        return { logs, fetches, store };
+    };
+    const ok = (body) => ({ status: 200, json: async () => body });
+    let r = await runUpdateCheck({}, ok({ version: '68.17.0', internal: 119 }));
+    assertEq(r.fetches.length, 1, 'no cache: version.json is fetched once');
+    assertEq(r.fetches[0].url, 'https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/version.json', 'from this repository');
+    assertEq(r.fetches[0].options.credentials, 'omit', 'without credentials');
+    assert(r.logs.some((l) => l.startsWith('[AD DEBUG] Update available: vaft v119')), 'a newer version is announced');
+    assertEq(JSON.parse(r.store.twitchAdSolutions_updateCheckCache).internal, 119, 'the result is cached');
+    r = await runUpdateCheck({ twitchAdSolutions_updateCheckCache: JSON.stringify({ checkedAt: Date.now() - 3600000, internal: 119, version: '68.17.0' }) }, ok({ internal: 120 }));
+    assertEq(r.fetches.length, 0, 'checked within the last day: no request');
+    assert(r.logs.some((l) => l.includes('vaft v119')), 'the cached result still shows the notice');
+    r = await runUpdateCheck({ twitchAdSolutions_updateCheckCache: JSON.stringify({ checkedAt: Date.now() - 25 * 3600000, internal: 118 }) }, ok({ internal: 118, version: '68.16.1' }));
+    assertEq(r.fetches.length, 1, 'cache older than a day: checked again');
+    assertEq(r.logs.length, 0, 'up to date: nothing is logged');
+    r = await runUpdateCheck({}, new Error('blocked'));
+    assertEq(r.logs.length, 0, 'a failed request is ignored silently');
+    r = await runUpdateCheck({}, { status: 404, json: async () => ({}) });
+    assertEq(r.store.twitchAdSolutions_updateCheckCache, undefined, 'a non-200 answer is not cached');
+    r = await runUpdateCheck({ twitchAdSolutions_updateCheck: 'false' }, ok({ internal: 119 }));
+    assertEq(r.fetches.length, 0, 'opt-out: no request');
 
     section('trackUserMuteIntent');
     class HTMLVideoElement {}
@@ -1259,12 +1301,23 @@ async function backupTests(format) {
 for (const format of formats) {
     currentFormat = format.name;
     workerTests(format);
-    mainTests(format);
+    await mainTests(format);
     await backupTests(format);
 }
 
 // Both formats must carry the same code (CLAUDE.md: synced pair)
 currentFormat = 'pair';
+section('vaft/version.json matches the scripts');
+{
+    const fs = require('fs');
+    const path = require('path');
+    const versionFile = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'vaft', 'version.json'), 'utf8'));
+    const userScript = fs.readFileSync(path.join(__dirname, '..', 'vaft', 'vaft.user.js'), 'utf8');
+    const ublockScript = fs.readFileSync(path.join(__dirname, '..', 'vaft', 'vaft-ublock-origin.js'), 'utf8');
+    assertEq(versionFile.version, (userScript.match(/^\/\/ @version\s+(\S+)/m) || [])[1], 'version.json "version" = @version');
+    assertEq(versionFile.internal, Number((userScript.match(/const ourTwitchAdSolutionsVersion = (\d+);/) || [])[1]), 'version.json "internal" = ourTwitchAdSolutionsVersion (userscript)');
+    assertEq(versionFile.internal, Number((ublockScript.match(/const ourTwitchAdSolutionsVersion = (\d+);/) || [])[1]), 'version.json "internal" = ourTwitchAdSolutionsVersion (uBlock)');
+}
 section('vaft.user.js and vaft-ublock-origin.js in sync');
 const pairDifferences = findPairDifferences();
 assertDeepEq(pairDifferences, [], 'no code differences between the two formats');

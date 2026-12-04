@@ -29,6 +29,7 @@ Every page load should show:
 
 - **No `[AD DEBUG]` line at all:** the script is not running. Check that the userscript manager is enabled for twitch.tv and, on Chrome/Edge, that **Allow user scripts** is on (`chrome://extensions` → *Details* of the userscript manager). For uBlock Origin, check the setup in the [README](README.md#ublock-origin).
 - **`loading` but no `Worker intercepted`:** vaft started after Twitch's player. See step 3 of [Install](README.md#install) (Tampermonkey: *Content Script API* = *UserScripts API Dynamic*). vaft tries to repair this itself (`Player worker was created before vaft loaded …`).
+- **`Update available: vaft v… — this is v…`:** a newer version exists. Userscript: check for updates in Tampermonkey/Violentmonkey. uBlock Origin: see [Updating the uBlock Origin version](README.md#updating-the-ublock-origin-version).
 - **`CONFLICT: vaft v<X> skipped — another script already active`:** two copies of vaft are installed. Remove one.
 
 ## A normal ad break

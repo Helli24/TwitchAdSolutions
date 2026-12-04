@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 117;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 118;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -4005,6 +4005,44 @@ twitch-videoad.js text/javascript
         }
     } catch {}
     console.log('[AD DEBUG] Config: ReloadPlayerAfterAd = ' + ReloadPlayerAfterAd + ', ForceAccessTokenPlayerType = ' + ForceAccessTokenPlayerType + ', PinBackupPlayerType = ' + PinBackupPlayerType);
+    // Fork (68.16.1): update notice. uBlock Origin reloads its resource only now and then, so a uBlock user can stay
+    // on an old version without noticing (Tampermonkey/Violentmonkey update on their own). At most once a day the
+    // tiny vaft/version.json is fetched (never awaited, every error ignored, no credentials); the result is cached
+    // in localStorage so each page load can show the notice. Opt-out: twitchAdSolutions_updateCheck=false
+    const UpdateCheckUrl = 'https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/version.json';
+    const UpdateCheckIntervalMs = 24 * 60 * 60 * 1000;
+    const UpdateCheckCacheKey = 'twitchAdSolutions_updateCheckCache';
+    function updateNoticeFor(latest, ourVersion) {
+        if (!latest || !Number.isFinite(latest.internal) || latest.internal <= ourVersion) {
+            return null;
+        }
+        return '[AD DEBUG] Update available: vaft v' + latest.internal + (latest.version ? ' (' + latest.version + ')' : '') + ' — this is v' + ourVersion + '. Userscript: check for updates in Tampermonkey/Violentmonkey. uBlock Origin: https://github.com/Helli24/TwitchAdSolutions#updating-the-ublock-origin-version';
+    }
+    async function checkForUpdate() {
+        try {
+            if (localStorage.getItem('twitchAdSolutions_updateCheck') === 'false') {
+                return;
+            }
+            let cached = null;
+            try {
+                cached = JSON.parse(localStorage.getItem(UpdateCheckCacheKey) || 'null');
+            } catch {}
+            if (!cached || !(Date.now() - cached.checkedAt < UpdateCheckIntervalMs)) {
+                const response = await (window.realFetch || fetch)(UpdateCheckUrl, { cache: 'no-store', credentials: 'omit' });
+                if (response.status !== 200) {
+                    return;
+                }
+                const data = await response.json();
+                cached = { checkedAt: Date.now(), internal: Number(data.internal), version: String(data.version || '') };
+                localStorage.setItem(UpdateCheckCacheKey, JSON.stringify(cached));
+            }
+            const notice = updateNoticeFor(cached, ourTwitchAdSolutionsVersion);
+            if (notice) {
+                console.log(notice);
+            }
+        } catch {}
+    }
+    checkForUpdate();
     // User mute intent: a mute/unmute of the player <video> within 1.5s of input aimed at the player (click,
     // drag or wheel on the player, or a key pressed outside a text field: Twitch's mute button, volume slider,
     // "m") is the user's choice; changes without such input are Twitch's own (autoplay policy, silent re-mute

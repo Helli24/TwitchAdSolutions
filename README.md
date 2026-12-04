@@ -69,6 +69,16 @@ The userscript is recommended: uBlock Origin [may stop applying the scripts](htt
 
 To stop using a script remove the filter and set the URL back to `unset`. Permalinks do not auto update; they are refreshed on every release.
 
+#### Updating the uBlock Origin version
+
+uBlock Origin reloads the script only now and then, and the *Filter lists* tab does not cover it. Since 68.16.1 the console shows `[AD DEBUG] Update available: …` when a newer version exists. To load it right away:
+
+1. In the advanced settings, append `?v=<number>` to the URL, e.g. `userResourcesLocation https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js?v=118`.
+2. Click *Apply changes* and restart the browser.
+3. Check the console on twitch.tv: `[AD DEBUG] TwitchAdSolutions vaft v… loading` shows the version.
+
+Raise the number on the next update (`?v=119`, …).
+
 ## Configuration
 
 The defaults work for most people. Settings are changed with one line in the browser console on twitch.tv, for example to hide the "Blocking ads" banner on the player:

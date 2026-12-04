@@ -26,6 +26,7 @@ Object.keys(localStorage).filter(k => k.startsWith('twitchAdSolutions_')).forEac
 | `twitchAdSolutions_preferLowQualityBackup` | `true` | Use the 360p backup when every full-quality backup carries ads. |
 | `twitchAdSolutions_reloadPlayerAfterAd` | `true` | Reload the player after a break to return to full quality. `false` uses pause/play (faster, less reliable). |
 | `twitchAdSolutions_recoverFromSilentMute` | `true` | Undo a mute Twitch sets on its own during a player reload. A mute you set yourself is kept (68.9.1). |
+| `twitchAdSolutions_updateCheck` | `true` | Once a day, check this repository for a newer vaft version and say so in the console (`Update available`). `false` turns the check off. *Fork.* |
 | `twitchAdSolutions_playerType` | `popout` | Player type used for stream tokens: `popout`, `embed`, `site`, `autoplay` (360p). |
 
 ## Advanced settings

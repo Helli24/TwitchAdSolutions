@@ -1307,6 +1307,45 @@ for (const format of formats) {
 
 // Both formats must carry the same code (CLAUDE.md: synced pair)
 currentFormat = 'pair';
+currentFormat = 'collapse-logs';
+section('collapse long logs in issues and comments');
+{
+    const { collapseLogs, MIN_LINES, MARKER } = require('../.github/scripts/collapse-logs.js');
+    const logLines = (n, prefix = '') => Array.from({ length: n }, (_, k) => prefix + '[AD DEBUG] line ' + k);
+    assertEq(MIN_LINES, 30, 'logs from 30 lines on are collapsed');
+    assertEq(collapseLogs('No log here, just text.'), null, 'no [AD DEBUG]: unchanged');
+    assertEq(collapseLogs(logLines(10).join('\n')), null, 'a short log stays visible');
+    assertEq(collapseLogs(null), null, 'an empty body is ignored');
+    // Issue form: the console field is a ```shell block between headings
+    const form = ['### What happened?', '', 'Black screen.', '', '### Console output ([AD DEBUG] lines)', '', '```shell', ...logLines(40), '```', '', '### Other Twitch extensions installed', '', '7TV'].join('\n');
+    const formOut = collapseLogs(form);
+    assert(formOut && formOut.includes('<details>\n<summary>[AD DEBUG] log, 40 lines (collapsed automatically by GitHub Actions)</summary>\n\n```shell\n'), 'issue form: the shell block is wrapped with the line count');
+    assert(formOut && formOut.includes('```\n\n</details>\n\n### Other Twitch extensions installed'), 'issue form: the block is closed before the next heading');
+    assert(formOut && formOut.startsWith('### What happened?\n\nBlack screen.'), 'issue form: the text before the log is unchanged');
+    assertEq(formOut && (formOut.match(/\[AD DEBUG\] line \d+/g) || []).length, 40, 'issue form: every log line is kept');
+    assertEq(collapseLogs(formOut), null, 'an already collapsed body is left alone');
+    // Comment in the field case (#36): prose, a plain-text log with 7TV lines in between, prose, a second log
+    const comment = ['With 68.15.2, I saw this issue randomly.', '', '**Here is the debug without 7tv:**', '', ...logLines(20, 'x:1 '), 'seventv.js:5 [7TV] [DEBUG] Ready', ...logLines(20), '', '', '**And with 7tv:**', '', ...logLines(35)].join('\n');
+    const commentOut = collapseLogs(comment);
+    assert(commentOut && commentOut.startsWith('With 68.15.2, I saw this issue randomly.\n\n**Here is the debug without 7tv:**\n\n<details>'), 'comment: the prose before the log is unchanged');
+    assertEq(commentOut && commentOut.split(MARKER).length - 1, 2, 'comment: both logs are collapsed separately');
+    assert(commentOut && commentOut.includes('[AD DEBUG] log, 41 lines'), 'comment: lines between [AD DEBUG] lines (7TV) belong to the log');
+    assert(commentOut && commentOut.includes('</details>\n\n\n**And with 7tv:**'), 'comment: the prose between the logs stays outside');
+    assert(commentOut && commentOut.includes('\n````text\n') && commentOut.includes('\n````\n'), 'comment: a plain-text log gets a code fence so its line breaks survive');
+    // A short log next to a long one: only the long one is collapsed
+    const mixed = ['```', ...logLines(5), '```', '', 'and the long one:', '', '```', ...logLines(31), '```'].join('\n');
+    const mixedOut = collapseLogs(mixed);
+    assertEq(mixedOut && mixedOut.split(MARKER).length - 1, 1, 'only the long block is collapsed');
+    assert(mixedOut && mixedOut.startsWith('```\n[AD DEBUG] line 0'), 'the short block stays as it was');
+    // A long code block without [AD DEBUG] is not touched
+    assertEq(collapseLogs(['Some [AD DEBUG] mention', '', '```', ...Array.from({ length: 40 }, () => 'other'), '```'].join('\n')), null, 'a long code block without [AD DEBUG] stays');
+    assertEq(collapseLogs('```\n' + logLines(40).join('\n')), null, 'an unclosed fence is left alone');
+    // The workflow skips the owner, bots and pull requests, and runs once (created/opened only)
+    const workflow = require('fs').readFileSync(require('path').join(__dirname, '..', '.github', 'workflows', 'collapse-logs.yml'), 'utf8');
+    assert(/issues:\n\s+types: \[opened\]/.test(workflow) && /issue_comment:\n\s+types: \[created\]/.test(workflow), 'workflow: only new issues and new comments');
+    assert(workflow.includes("user.login != github.repository_owner") && workflow.includes("user.type != 'Bot'") && workflow.includes('!github.event.issue.pull_request'), 'workflow: skips the owner, bots and pull requests');
+    assert(!/\$\{\{\s*github\.event\.(issue|comment)\.body/.test(workflow.split('run: |')[1] || ''), 'workflow: the body never goes into the shell script');
+}
 section('vaft/version.json matches the scripts');
 {
     const fs = require('fs');

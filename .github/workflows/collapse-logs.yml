@@ -1,0 +1,53 @@
+name: Collapse long logs
+
+# Collapses long [AD DEBUG] console logs in new issues and new comments into an expandable block
+# (rules in .github/scripts/collapse-logs.js). Runs once per issue or comment, never on edits, skips
+# pull requests, bots and the repository owner. The issue or comment text is only read as data.
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  collapse:
+    if: >-
+      !github.event.issue.pull_request && (
+        (github.event_name == 'issues' && github.event.issue.user.type != 'Bot' && github.event.issue.user.login != github.repository_owner && contains(github.event.issue.body, '[AD DEBUG]')) ||
+        (github.event_name == 'issue_comment' && github.event.comment.user.type != 'Bot' && github.event.comment.user.login != github.repository_owner && contains(github.event.comment.body, '[AD DEBUG]'))
+      )
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        sparse-checkout: .github/scripts
+        persist-credentials: false
+
+    - name: Collapse the log
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        EVENT: ${{ github.event_name }}
+        ISSUE_NUMBER: ${{ github.event.issue.number }}
+        COMMENT_ID: ${{ github.event.comment.id }}
+      run: |
+        if [ "$EVENT" = "issues" ]; then
+          endpoint="repos/$REPO/issues/$ISSUE_NUMBER"
+        else
+          endpoint="repos/$REPO/issues/comments/$COMMENT_ID"
+        fi
+        gh api "$endpoint" --jq '.body' > "$RUNNER_TEMP/body.md"
+        status=0
+        node .github/scripts/collapse-logs.js "$RUNNER_TEMP/body.md" "$RUNNER_TEMP/new.md" || status=$?
+        if [ "$status" = "3" ]; then
+          echo "No long log to collapse"
+          exit 0
+        fi
+        if [ "$status" != "0" ]; then
+          exit "$status"
+        fi
+        gh api -X PATCH "$endpoint" -F "body=@$RUNNER_TEMP/new.md" --jq '.html_url'

@@ -71,13 +71,9 @@ To stop using a script remove the filter and set the URL back to `unset`. Permal
 
 #### Updating the uBlock Origin version
 
-uBlock Origin reloads the script only now and then, and the *Filter lists* tab does not cover it. Since 68.16.1 the console shows `[AD DEBUG] Update available: …` when a newer version exists. To load it right away:
+uBlock Origin reloads the script together with its own *uBlock filters* list, not on every update check. Since 68.16.1 the console shows `[AD DEBUG] Update available: …` when a newer version exists. To load it right away: Dashboard → *Filter lists* → click the clock icon next to *uBlock filters* (clears its cache) → *Update now*, then reload Twitch. The console line `vaft v… loading` shows the version.
 
-1. In the advanced settings, append `?v=<number>` to the URL, e.g. `userResourcesLocation https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js?v=118`.
-2. Click *Apply changes* and restart the browser.
-3. Check the console on twitch.tv: `[AD DEBUG] TwitchAdSolutions vaft v… loading` shows the version.
-
-Raise the number on the next update (`?v=119`, …).
+Optional: the [advanced setting](https://github.com/gorhill/uBlock/wiki/Advanced-settings#autoupdateperiod) `autoUpdatePeriod` sets how many hours uBlock Origin waits between update checks (older installs may still have `7`).
 
 ## Configuration
 

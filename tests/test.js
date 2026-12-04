@@ -1007,6 +1007,52 @@ async function backupTests(format) {
     W.PictureByPictureBackup = true;
     await breakEnd(info, 5010);
 
+    section('picture-by-picture fast path (68.16.2)');
+    // Field log #36 (v117): every other type ad-laden, picture-by-picture clean, found after 6.6s / 7 tokens
+    const hostsFetched = [];
+    const trackingFetch = (url) => { hostsFetched.push(new URL(url).hostname.split('.')[0]); return realFetch(url); };
+    info = newTrackedStream();
+    adTypes = new Set(allSourceTypes);
+    await W.processM3U8(variantUrl, nativeAds(8500), trackingFetch);
+    assertEq(info.ActiveBackupPlayerType, 'picture-by-picture', 'break 1: picture-by-picture is the clean backup');
+    assertEq(info.LastBreakPictureByPictureWon, true, 'break 1: remembered');
+    await breakEnd(info, 8510);
+    info.LastPlayerReload = 0;// outside the post-reload minimal-requests window
+    hostsFetched.length = 0;
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(8600), trackingFetch);
+    const probed = hostsFetched.filter((h) => h !== 'usher');
+    assertDeepEq(probed, ['autoplay', 'picture-by-picture'], 'break 2: picture-by-picture is probed right after autoplay, the Source types are skipped');
+    assertEq(info.ActiveBackupPlayerType, 'picture-by-picture', 'break 2: picture-by-picture is committed');
+    assertEq(logs.filter((l) => l.includes('Picture-by-picture probed right after autoplay')).length, 1, 'break 2: the fast path is logged once');
+    await breakEnd(info, 8610);
+    info.LastPlayerReload = 0;// outside the post-reload minimal-requests window
+    // autoplay clean again: committed first, the fast path ends
+    adTypes = new Set(['site', 'popout', 'mobile_web', 'embed']);
+    await W.processM3U8(variantUrl, nativeAds(8700), trackingFetch);
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'break 3: a clean autoplay is committed');
+    assertEq(info.LastBreakPictureByPictureWon, false, 'break 3: the fast path ends');
+    await breakEnd(info, 8710);
+    info.LastPlayerReload = 0;// outside the post-reload minimal-requests window
+    // A clean site-PS4 at a preroll leaves the flag as it is (it does not help on midrolls)
+    info.LastBreakPictureByPictureWon = true;
+    adTypes = new Set(allSourceTypes);
+    W.fetch = async () => ({ blob: async () => null });
+    await W.processM3U8(variantUrl, mediaPlaylist('native.invalid', 8800, ['Amazon|1', 'Amazon|1', 'Amazon|1'], 'PREROLL'), trackingFetch);
+    assertEq(info.ActiveBackupPlayerType, 'site-PS4', 'preroll: site-PS4 is committed');
+    assertEq(info.LastBreakPictureByPictureWon, true, 'a site-PS4 commit leaves the flag as it is');
+    await breakEnd(info, 8810);
+    info.LastPlayerReload = 0;// outside the post-reload minimal-requests window
+    // Opt-out (FastAutoplayFirstTry=false): the usual order
+    W.FastAutoplayFirstTry = false;
+    info.LastBreakPictureByPictureWon = true;
+    hostsFetched.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(8900), trackingFetch);
+    assertEq(hostsFetched.filter((h) => h !== 'usher').pop(), 'picture-by-picture', 'opt-out: picture-by-picture is probed last');
+    assert(hostsFetched.includes('site'), 'opt-out: the Source types are probed first');
+    W.FastAutoplayFirstTry = true;
+    await breakEnd(info, 8910);
+
     section('ad-laden backup sessions (68.13.0)');
     // Field logs since Nov 24: every backup type carries ads, each new backup session is in its own preroll
     // ("3 segs, seq 0..2" on every poll), and vaft requested a new token for every type on every poll.

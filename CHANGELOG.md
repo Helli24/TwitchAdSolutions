@@ -1,3 +1,11 @@
+## v68.16.2 (2026-12-05)
+
+### Changed
+- **Picture-by-picture right after autoplay when it saved the last break** — field log (#36, v117): at a preroll every other backup type carried ads and Twitch's mini-player stream (picture-by-picture, 360p) was ad-free, but as the last type in the order it was found only after 6.6 s and 7 token requests, so the picture froze for 5 s. When picture-by-picture was the clean backup of the last break, it is now probed right after autoplay (`LastBreakPictureByPictureWon`), like the existing autoplay fast path. A clean commit of any other type ends this again; a clean site-PS4 at a preroll leaves it as it is. Log: `Picture-by-picture probed right after autoplay — it was the clean backup in the previous break`. Same opt-out as the autoplay fast path: `twitchAdSolutions_fastAutoplayFirstTry=false`. vaft only
+
+### Tests
+- 799 checks: picture-by-picture committed and remembered, probed right after autoplay in the next break (the four Source types skipped), ended by a clean autoplay, kept by a clean site-PS4, and the opt-out. Each change was checked by reverting it: every revert fails the suite.
+
 ## v68.16.1 (2026-12-04)
 
 Dedicated to the (as far as we know) one and only person running vaft as a uBlock Origin resource in Firefox. This one's for you. 👋

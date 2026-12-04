@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 118;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 119;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -209,6 +209,8 @@ twitch-videoad.js text/javascript
             LoggedWarmCleanThisBreak: false,
             LoggedSitePs4ThisBreak: false,
             LoggedWholeBreakKeepThisBreak: false,
+            LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
+            LoggedFastPictureByPictureThisBreak: false,
             ActiveBackupPlayerType: null,
             PinnedBackupPlayerType: null,
             LastCommittedBackupPlayerType: null,
@@ -1718,6 +1720,23 @@ twitch-videoad.js text/javascript
                     console.log('[AD DEBUG] LowQualityFirst — probing autoplay (360p) before Source types');
                 }
             }
+            // Fork (68.16.2): when picture-by-picture was the only clean backup in the last break, probe it right
+            // after autoplay instead of last. Field log #36 (v117): every other type carried ads, picture-by-picture
+            // was clean, but finding it took 6.6s (7 token requests) and the picture froze for 5s. Same opt-out as
+            // the autoplay fast path (FastAutoplayFirstTry).
+            if (FastAutoplayFirstTry && PictureByPictureBackup && streamInfo.LastBreakPictureByPictureWon) {
+                const pbpIdx = playerTypesToTry.indexOf('picture-by-picture');
+                const autoplayPos = playerTypesToTry.indexOf('autoplay');
+                const targetIdx = autoplayPos >= 0 ? autoplayPos + 1 : 0;
+                if (pbpIdx > targetIdx) {
+                    playerTypesToTry.splice(pbpIdx, 1);
+                    playerTypesToTry.splice(targetIdx, 0, 'picture-by-picture');
+                    if (!streamInfo.LoggedFastPictureByPictureThisBreak) {
+                        streamInfo.LoggedFastPictureByPictureThisBreak = true;
+                        console.log('[AD DEBUG] Picture-by-picture probed right after autoplay — it was the clean backup in the previous break');
+                    }
+                }
+            }
             // Fork (SitePs4Backup): on a preroll, or an ad within ColdStartWindowMs of the stream session's start
             // (Twitch often labels that one MIDROLL), probe 'site-PS4' first: full quality if Twitch serves it
             // without the break. Not on other midrolls, where it was dirty (ryanbr 3/3, twizen), and not in the
@@ -2041,6 +2060,9 @@ twitch-videoad.js text/javascript
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
                     const backupHasAds = hasAdTags(backupM3u8);// Fork: an ad-laden commit is never pinned and says so in the log
+                    if (!backupHasAds && backupPlayerType !== 'site-PS4') {
+                        streamInfo.LastBreakPictureByPictureWon = backupPlayerType === 'picture-by-picture';// Fork (68.16.2); site-PS4 only covers prerolls, so it leaves this as it is
+                    }
                     const warmStartedAt = streamInfo.BackupSessionStartedAt[backupPlayerType] || 0;
                     if (WarmBackup && backupPlayerType === 'autoplay' && !backupHasAds && warmStartedAt && warmStartedAt < streamInfo.AdBreakStartedAt && !streamInfo.LoggedWarmCleanThisBreak) {
                         streamInfo.LoggedWarmCleanThisBreak = true;
@@ -2216,6 +2238,7 @@ twitch-videoad.js text/javascript
                 streamInfo.LoggedWarmCleanThisBreak = false;
                 streamInfo.LoggedSitePs4ThisBreak = false;
                 streamInfo.LoggedWholeBreakKeepThisBreak = false;
+                streamInfo.LoggedFastPictureByPictureThisBreak = false;
                 streamInfo.BackupSessionReplacedAt = Object.create(null);
                 // Fork: recovery segments belong to this break; a later break must not replay them
                 streamInfo.RecoverySegments = [];

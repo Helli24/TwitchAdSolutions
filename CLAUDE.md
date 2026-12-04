@@ -92,6 +92,10 @@ All logs use `[AD DEBUG]` prefix. Logs in `.toString()` functions must use `cons
 
 `.github/workflows/release.yml` runs on every push to master that touches `vaft/` (and manually). If vaft's `@version` has no tag yet it rewrites the README permalinks, commits `vX.Y.Z`, tags it (commit and tag in one atomic push) and publishes a GitHub release via the `gh` CLI with the scripts, a ZIP and `SHA256SUMS` as assets and only that version's CHANGELOG section as notes. Already tagged versions are skipped (a manual run re-attaches assets). So: bump `@version` and add a `## vX.Y.Z (date)` CHANGELOG section in the same PR. The README install link uses `releases/latest/download/vaft.user.js` (counted by the downloads badge); `@updateURL` stays on raw master.
 
+## Issue logs
+
+`.github/workflows/collapse-logs.yml` runs on new issues and new issue comments (not on edits, not on PRs, not for the repository owner or bots) that contain `[AD DEBUG]`. `.github/scripts/collapse-logs.js` (`collapseLogs()`, tested in `tests/test.js`) wraps every log of 30+ lines in `<details>` with the summary `[AD DEBUG] log, N lines (collapsed automatically by GitHub Actions)`; plain-text logs get a code fence, text around the log is unchanged, a body with that summary is never touched again. The body is only read via `gh api` into a file, never interpolated into the shell. The bug report form requires the console log field (`.github/ISSUE_TEMPLATE/config.yml` disables blank issues).
+
 ## Docs
 
 - `README.md` — install, scripts, a thematic "What's different in this fork" list (no per-version rows: add or extend a bullet only for a new user-visible feature), troubleshooting. Version details belong in `CHANGELOG.md`.

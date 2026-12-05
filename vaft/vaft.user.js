@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.16.2
+// @version      68.17.0
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 119;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 120;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -139,6 +139,7 @@
         scope.ColdStartWindowMs = 90000;// Fork: an ad this soon after the stream session started counts as the stream-start ad even when Twitch labels it MIDROLL (field logs: 'midroll' 2-5s after opening a channel)
         scope.StaggeredBackupSessions = true;// Fork (68.16.0): on a midroll, WholeBreakSessionTypes keep an ad-laden session for the whole break instead of replacing it after BackupSessionMaxAdAgeMs. Opt-out: twitchAdSolutions_staggeredBackupSessions=false
         scope.WholeBreakSessionTypes = ['autoplay', 'picture-by-picture'];
+        scope.AndroidBackups = true;// Fork (68.17.0, test; idea and measurement: Purple AdBlock 2.8.1, F-35, arthurbolsoni/Purple-adblock): also request 'site' and 'picture-by-picture' as Twitch's Android app ('site-android' right after autoplay, 'picture-by-picture-android' last). Opt-out: twitchAdSolutions_androidBackups=false
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
         scope.UntrackedAdReloadGaveUpAt = 0;// planUntrackedAdReload: last "giving up" log
@@ -233,6 +234,7 @@
             LoggedWholeBreakKeepThisBreak: false,
             LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
             LoggedFastPictureByPictureThisBreak: false,
+            LoggedAndroidBackupsThisBreak: false,
             ActiveBackupPlayerType: null,
             PinnedBackupPlayerType: null,
             LastCommittedBackupPlayerType: null,
@@ -445,6 +447,7 @@
                     AlignBackupSequence = ${AlignBackupSequence};
                     UntrackedReload = ${UntrackedReload};
                     PictureByPictureBackup = ${PictureByPictureBackup};
+                    AndroidBackups = ${AndroidBackups};
                     KeepBackupSessions = ${KeepBackupSessions};
                     WarmBackup = ${WarmBackup};
                     SitePs4Backup = ${SitePs4Backup};
@@ -1844,6 +1847,27 @@
                     }
                 }
             }
+            // Fork (68.17.0, AndroidBackups, test): Purple AdBlock 2.8.1 (F-35, arthurbolsoni/Purple-adblock) requests
+            // 'site' and 'picture-by-picture' with platform android. In its maintainer's logged-in measurements the
+            // android-platform types had no ad segments at any break measured while every web type had them at prerolls
+            // (site@android clean in 8 of 10 breaks). 'site-android' (full quality) goes right after autoplay (after
+            // picture-by-picture when that one is moved up), 'picture-by-picture-android' (360p) last. Not in the
+            // post-reload minimal-requests window, where the first probe may be committed unchecked.
+            if (AndroidBackups && (PreferLowQualityBackup || LowQualityFirst) && !isDoingMinimalRequests && !playerTypesToTry.includes('site-android')) {
+                const autoplayAt = playerTypesToTry.indexOf('autoplay');
+                let androidAt = autoplayAt >= 0 ? autoplayAt + 1 : 0;
+                if (playerTypesToTry[androidAt] === 'picture-by-picture') {
+                    androidAt++;
+                }
+                playerTypesToTry.splice(androidAt, 0, 'site-android');
+                if (PictureByPictureBackup) {
+                    playerTypesToTry.push('picture-by-picture-android');
+                }
+                if (!streamInfo.LoggedAndroidBackupsThisBreak) {
+                    streamInfo.LoggedAndroidBackupsThisBreak = true;
+                    console.log('[AD DEBUG] Android backups probed (test) — site-android after autoplay' + (PictureByPictureBackup ? ', picture-by-picture-android last' : '') + ' (idea: Purple AdBlock 2.8.1)');
+                }
+            }
             // Fork (SitePs4Backup): on a preroll, or an ad within ColdStartWindowMs of the stream session's start
             // (Twitch often labels that one MIDROLL), probe 'site-PS4' first: full quality if Twitch serves it
             // without the break. Not on other midrolls, where it was dirty (ryanbr 3/3, twizen), and not in the
@@ -2034,7 +2058,7 @@
                                     // caused the v58 freeze regression (issue #112) because the strip+recovery
                                     // loop would engage even when a clean alternate was available on another
                                     // player type.
-                                    if (hasAdTags(m3u8Text) && playerType !== 'picture-by-picture') {
+                                    if (hasAdTags(m3u8Text) && playerType !== 'picture-by-picture' && playerType !== 'picture-by-picture-android') {
                                         lastResortPlayerType = playerType;
                                         lastResortM3u8 = m3u8Text;
                                         if (playerType === streamInfo.ActiveBackupPlayerType) {
@@ -2183,12 +2207,12 @@
                     // different ad-laden Source type at the new last position instead — user
                     // gets a Source-tier ad-marked backup (strip+recovery path engages,
                     // freezes likely) instead of the intended 360p clean autoplay backup.
-                    if (!backupHasAds && ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && backupPlayerType !== 'picture-by-picture' && backupPlayerType !== 'site-PS4') || sourceQualityTypes.includes(backupPlayerType))) {
+                    if (!backupHasAds && ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && backupPlayerType !== 'picture-by-picture' && !parseBackupCandidate(backupPlayerType).hasPlatformSuffix) || sourceQualityTypes.includes(backupPlayerType))) {
                         streamInfo.PinnedBackupPlayerType = backupPlayerType;
                     }
                     console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}`);
                     if (streamInfo.EscapeHatchFired) {
-                        const qualityTier = (backupPlayerType === 'autoplay' || backupPlayerType === 'picture-by-picture') ? '360p' : 'Source';
+                        const qualityTier = (backupPlayerType === 'autoplay' || backupPlayerType.startsWith('picture-by-picture')) ? '360p' : 'Source';
                         console.log('[AD DEBUG] Post-escape backup: ' + backupPlayerType + ' (' + qualityTier + ') — recovered from sticky-path freeze');
                     } else if (backupHasAds) {
                         console.log('[AD DEBUG] Ad-laden backup committed (' + backupPlayerType + ') — no clean backup type right now, its ad segments are stripped');
@@ -2211,6 +2235,8 @@
                         }
                     } else if (backupPlayerType === 'site-PS4') {
                         console.log('[AD DEBUG] site-PS4 backup committed — full quality, clean on ' + (streamInfo.IsMidroll ? 'a stream-start ad' : 'a preroll'));
+                    } else if (backupPlayerType === 'site-android' || backupPlayerType === 'picture-by-picture-android') {
+                        console.log('[AD DEBUG] Android backup committed (' + backupPlayerType + ') — ' + (backupPlayerType === 'site-android' ? 'full quality' : '360p') + ', requested as Twitch\'s Android app (test, idea: Purple AdBlock 2.8.1)');
                     } else if (backupPlayerType === 'picture-by-picture') {
                         // Not a Source-tier win: leave the fast-autoplay state as it is
                         console.log('[AD DEBUG] Picture-by-picture backup committed — 360p, every other type (' + (streamInfo.LoggedBackupAdsByType ? [...streamInfo.LoggedBackupAdsByType].filter((t) => t !== 'picture-by-picture').join(', ') : 'none') + ') carried ads');
@@ -2351,6 +2377,7 @@
                 streamInfo.LoggedSitePs4ThisBreak = false;
                 streamInfo.LoggedWholeBreakKeepThisBreak = false;
                 streamInfo.LoggedFastPictureByPictureThisBreak = false;
+                streamInfo.LoggedAndroidBackupsThisBreak = false;
                 streamInfo.BackupSessionReplacedAt = Object.create(null);
                 // Fork: recovery segments belong to this break; a later break must not replay them
                 streamInfo.RecoverySegments = [];
@@ -2378,7 +2405,7 @@
                     // For autoplay (360p) specifically, the reload also restores Source
                     // quality (autoplay-scoped token only serves 360p variant ladder).
                     if (streamInfo.LastCommittedBackupPlayerType) {
-                        const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay' || streamInfo.LastCommittedBackupPlayerType === 'picture-by-picture';
+                        const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay' || streamInfo.LastCommittedBackupPlayerType.startsWith('picture-by-picture');
                         const reason = isAutoplay ? streamInfo.LastCommittedBackupPlayerType + ' (360p) — restoring Source quality' : streamInfo.LastCommittedBackupPlayerType + ' — flushing MediaSource to prevent A/V desync accumulation';
                         console.log('[AD DEBUG] End-of-break reload: ' + reason);
                         streamInfo.LastPlayerReload = Date.now();
@@ -4142,6 +4169,10 @@
         if (localStorage.getItem('twitchAdSolutions_keepBackupSessions') === 'false') {
             KeepBackupSessions = false;
             console.log('[AD DEBUG] KeepBackupSessions disabled via localStorage — an ad-laden backup gets a new access token on every poll');
+        }
+        if (localStorage.getItem('twitchAdSolutions_androidBackups') === 'false') {
+            AndroidBackups = false;
+            console.log('[AD DEBUG] AndroidBackups disabled via localStorage — site-android and picture-by-picture-android are not requested');
         }
         if (localStorage.getItem('twitchAdSolutions_pictureByPictureBackup') === 'false') {
             PictureByPictureBackup = false;

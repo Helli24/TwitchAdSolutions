@@ -113,4 +113,4 @@ Proxies are the most reliable way of avoiding ads ([buffering / downtime info](f
 
 ## Credits
 
-Based on [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) and [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions); vaft originates from [cleanlock/VideoAdBlockForTwitch](https://github.com/cleanlock/VideoAdBlockForTwitch#credits). Several fixes follow [GosuDRM/TTV-AB](https://github.com/GosuDRM/TTV-AB). [MIT License](LICENSE).
+Based on [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) and [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions); vaft originates from [cleanlock/VideoAdBlockForTwitch](https://github.com/cleanlock/VideoAdBlockForTwitch#credits). Several fixes follow [GosuDRM/TTV-AB](https://github.com/GosuDRM/TTV-AB). The site-PS4 backup comes from [chardido/twizen-adblock](https://github.com/chardido/twizen-adblock) via ryanbr, the Android backups from [Purple AdBlock](https://github.com/arthurbolsoni/Purple-adblock). [MIT License](LICENSE).

@@ -1,3 +1,11 @@
+## v68.17.0 (2026-12-05)
+
+### Added
+- **Android backups (test)** (`androidBackups`, default on) — idea and measurements from [Purple AdBlock](https://github.com/arthurbolsoni/Purple-adblock) 2.8.1 (F-35, by arthurbolsoni): request `site` and `picture-by-picture` as Twitch's Android app (`platform: android`). In its maintainer's logged-in measurements the Android-platform types had no ad segments at any break measured while every web type had them at prerolls (`site@android` clean in 8 of 10 breaks). vaft now probes `site-android` (full quality) right after autoplay (after picture-by-picture when that one is moved up) and `picture-by-picture-android` (360p) last; the usher request carries the plain player type, as for site-PS4. Neither is ever pinned or taken as the ad-laden last resort, and they are not requested in the post-reload minimal-requests window. Logs: `Android backups probed (test) — …` once per break and `Android backup committed (site-android) — full quality …`. Unconfirmed in vaft's own field logs so far; costs up to two extra token requests in a break where autoplay carries ads. Opt-out: `twitchAdSolutions_androidBackups=false`. vaft only
+
+### Tests
+- 827 checks: both candidates parsed, `site-android` probed right after autoplay and committed (usher `player_type=site`, never pinned), `picture-by-picture-android` last and committed, never the last resort, the order with the picture-by-picture fast path, and the opt-out. Each change was checked by reverting it: every revert fails the suite.
+
 ## v68.16.2 (2026-12-05)
 
 ### Changed

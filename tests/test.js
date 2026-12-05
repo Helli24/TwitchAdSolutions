@@ -951,6 +951,7 @@ async function backupTests(format) {
         }
     };
 
+    W.AndroidBackups = false;// the sections before 68.17.0 describe the order without the Android types; tested in their own section
     section('picture-by-picture backup (68.12.2)');
     // Autoplay clean (the usual case): picture-by-picture is never requested
     let info = newTrackedStream();
@@ -1280,6 +1281,58 @@ async function backupTests(format) {
     assertDeepEq(strip.RecoverySegments, [], 'a stale cache is dropped');
     assert(logs.some((l) => l.includes('Recovery segments are') && l.includes('not replaying')), 'dropping a stale cache is logged');
     assertEq(W.RecoverySegmentsMaxAgeMs, 30000, 'recovery segments are replayed for at most 30s');
+
+    section('Android backups (68.17.0, idea: Purple AdBlock 2.8.1)');
+    W.AndroidBackups = true;
+    assertEq(W.parseBackupCandidate('site-android').platform, 'android', "'site-android' is site on platform android");
+    assertDeepEq(W.parseBackupCandidate('picture-by-picture-android'), { playerType: 'picture-by-picture', platform: 'android', hasPlatformSuffix: true }, "'picture-by-picture-android' is picture-by-picture on platform android");
+    // every web type and autoplay ad-laden, site-android clean: probed right after autoplay, committed at full quality
+    info = newTrackedStream();
+    adTypes = new Set(allSourceTypes);
+    requested.length = 0;
+    usherRequests.length = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(9000), realFetch);
+    assertDeepEq(requested, ['autoplay', 'site-android'], 'site-android is probed right after autoplay');
+    assertEq(info.ActiveBackupPlayerType, 'site-android', 'a clean site-android is committed');
+    assertEq(usherRequests[1].searchParams.get('player_type'), 'site', 'its usher request carries player_type=site');
+    assert(logs.some((l) => l.includes('Android backups probed (test)') && l.includes('Purple AdBlock 2.8.1')), 'the probe is logged once with its origin');
+    assert(logs.some((l) => l.includes('Android backup committed (site-android) — full quality')), 'the commit is logged');
+    assert(info.PinnedBackupPlayerType !== 'site-android', 'site-android is never pinned');
+    await breakEnd(info, 9010);
+    info.LastPlayerReload = 0;
+    // only picture-by-picture-android clean: tried last, committed at 360p
+    adTypes = new Set([...allSourceTypes, 'site-android', 'picture-by-picture']);
+    requested.length = 0;
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9100), realFetch);
+    assertEq(requested[requested.length - 1], 'picture-by-picture-android', 'picture-by-picture-android is the last type');
+    assertEq(info.ActiveBackupPlayerType, 'picture-by-picture-android', 'a clean picture-by-picture-android is committed');
+    assert(logs.some((l) => l.includes('Android backup committed (picture-by-picture-android) — 360p')), 'its commit is logged');
+    await breakEnd(info, 9110);
+    info.LastPlayerReload = 0;
+    // every type ad-laden: the last resort stays a web type, never picture-by-picture-android
+    adTypes = new Set([...allSourceTypes, 'site-android', 'picture-by-picture', 'picture-by-picture-android']);
+    await W.processM3U8(variantUrl, nativeAds(9200), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'embed', 'everything ad-laden: embed is the last resort as before');
+    await breakEnd(info, 9210);
+    info.LastPlayerReload = 0;
+    // picture-by-picture moved up (68.16.2) stays ahead of site-android
+    info.LastBreakPictureByPictureWon = true;
+    adTypes = new Set([...allSourceTypes, 'site-android', 'picture-by-picture', 'picture-by-picture-android']);
+    hostsFetched.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9250), trackingFetch);
+    assertDeepEq(hostsFetched.filter((h) => h !== 'usher').slice(0, 3), ['autoplay', 'picture-by-picture', 'site-android'], 'with the picture-by-picture fast path: autoplay, picture-by-picture, site-android');
+    await breakEnd(info, 9260);
+    info.LastPlayerReload = 0;
+    // opt-out
+    W.AndroidBackups = false;
+    adTypes = new Set(allSourceTypes);
+    requested.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9300), realFetch);
+    assert(!requested.some((t) => t.endsWith('-android')), 'opt-out: no Android type is requested');
+    await breakEnd(info, 9310);
+    W.AndroidBackups = false;
 
     section('site-PS4 backup (68.15.0)');
     // Since Dec 2 every web backup type can carry the preroll; site on platform ps4 was clean on prerolls

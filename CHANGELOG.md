@@ -22,7 +22,7 @@ First merge of [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolu
 - The uBlock file is generated from the userscript (header and host check aside), so the two are identical code.
 
 ### Tests
-- 831 checks: new default backup order, codec tiering via the new signature, maf-ad/trigger no longer signifiers, worker scope with `AbortController` and timers (as in a real worker). ryanbr's `tests/test-shipped.js` is not adopted (it reads the removed `vaft_testing`, `video-swap-new` and `strip` files).
+- 839 checks: the 20 s hold with `keepBackupSessions=false` (committed session cached, no new token on a held poll), new default backup order, codec tiering via the new signature, maf-ad/trigger no longer signifiers, worker scope with `AbortController` and timers (as in a real worker). ryanbr's `tests/test-shipped.js` is not adopted (it reads the removed `vaft_testing`, `video-swap-new` and `strip` files).
 
 ## v68.17.0 (2026-12-05)
 

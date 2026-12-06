@@ -2970,6 +2970,8 @@ twitch-videoad.js text/javascript
             let lastResortPlayerType = null;
             let lastResortM3u8 = null;
             let activeResortM3u8 = null;// the active backup type's own ad-laden playlist, preferred as last resort
+            let lastResortEncodings = null;// their sessions (encodings = token), restored for ryanbr's 20s hold when KeepBackupSessions is off
+            let activeResortEncodings = null;
             // Roll-type gate: drop preroll-only candidates on a midroll. Runs before the pinned-
             // type reorder below, which would otherwise splice a dropped candidate back in, and
             // iterates backwards because it splices.
@@ -3347,13 +3349,17 @@ twitch-videoad.js text/javascript
                                     if (backupHasAds && playerType !== 'picture-by-picture' && playerType !== 'picture-by-picture-android') {
                                         lastResortPlayerType = playerType;
                                         lastResortM3u8 = m3u8Text;
+                                        lastResortEncodings = encodingsM3u8;
                                         if (playerType === streamInfo.ActiveBackupPlayerType) {
                                             activeResortM3u8 = m3u8Text;
+                                            activeResortEncodings = encodingsM3u8;
                                         }
                                     }
                                     // Fork (KeepBackupSessions): keep this session; a new token would start a new preroll
                                     // (60s of ads in this session, not session age: a warm session started long ago keeps its chance)
-                                    if (backupHasAds && shouldKeepAdLadenSession(streamInfo, playerType, Date.now())) {
+                                    if (backupHasAds && holdingLastResort) {
+                                        keepAdLadenSession = true;// ryanbr's hold: the held type stays on its cached session
+                                    } else if (backupHasAds && shouldKeepAdLadenSession(streamInfo, playerType, Date.now())) {
                                         keepAdLadenSession = true;
                                         if (Date.now() - streamInfo.BackupSessionAdSince[playerType] >= BackupSessionMaxAdAgeMs && !streamInfo.LoggedWholeBreakKeepThisBreak) {
                                             streamInfo.LoggedWholeBreakKeepThisBreak = true;
@@ -3404,6 +3410,11 @@ twitch-videoad.js text/javascript
                 if (!holdingLastResort && !KeepBackupSessions) {
                     console.log('[AD DEBUG] All backup player types ad-laden — holding ' + resortType + ' for 20s instead of searching every poll');
                     streamInfo.AllBackupsAdLadenAt = Date.now();
+                    // The loop dropped every ad-laden session; the hold needs the committed type's one (holdingLastResort)
+                    const resortEncodings = activeResortM3u8 ? activeResortEncodings : lastResortEncodings;
+                    if (resortEncodings) {
+                        streamInfo.BackupEncodingsM3U8Cache[resortType] = resortEncodings;
+                    }
                 }
             } else if (backupM3u8 && !hasAdTags(backupM3u8)) {
                 streamInfo.AllBackupsAdLaden = false;
@@ -3810,7 +3821,6 @@ twitch-videoad.js text/javascript
                 streamInfo.EarlyReloadAtPoll = 0;
                 streamInfo.TotalAllStrippedPolls = 0;
                 streamInfo.AllBackupsAdLaden = false;
-                streamInfo.LoggedEarlyReloadSkipThisBreak = false;
                 streamInfo.ActiveBackupWasClean = false;
                 streamInfo.LoggedWarmAdsThisBreak = false;
                 streamInfo.LoggedWarmCleanThisBreak = false;

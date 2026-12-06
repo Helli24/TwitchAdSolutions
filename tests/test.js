@@ -1140,13 +1140,19 @@ async function backupTests(format) {
     await breakEnd(info, 6010);
     assertEq(info.AllBackupsAdLaden, false, 'break end clears the mark');
     assertEq(Object.keys(info.BackupSessionReplacedAt).length, 0, 'break end clears pending replacement markers');
-    // Opt-out: a new token per type on every poll, as before 68.13.0
+    // Opt-out: no kept sessions. 68.18.0: ryanbr's 20s hold then applies (only the committed type, on its own session)
     W.KeepBackupSessions = false;
     info = newTrackedStream();
     requested.length = 0;
+    logs.length = 0;
     await W.processM3U8(variantUrl, nativeAds(7000), realFetch);
-    await W.processM3U8(variantUrl, nativeAds(7001), realFetch);
-    assertEq(requested.length, 12, 'opt-out: every poll requests a new token per type');
+    assertEq(requested.length, 6, 'opt-out: the first search requests a token per type');
+    assert(info.AllBackupsAdLadenAt > 0 && !!info.BackupEncodingsM3U8Cache[info.ActiveBackupPlayerType], 'opt-out: the hold starts with the committed session cached');
+    assert(logs.some((l) => l.includes('holding ' + info.ActiveBackupPlayerType + ' for 20s')), 'opt-out: the hold is logged');
+    const heldType = info.ActiveBackupPlayerType;
+    out = await W.processM3U8(variantUrl, nativeAds(7001), realFetch);
+    assertEq(requested.length, 6, 'opt-out: a held poll requests no new token');
+    assertEq(info.ActiveBackupPlayerType, heldType, 'opt-out: the held type stays');
     W.KeepBackupSessions = true;
     await breakEnd(info, 7010);
 

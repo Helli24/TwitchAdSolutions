@@ -24,7 +24,7 @@
 > [!NOTE]
 > **Status (2026-12-03):** On Nov 24–25, Twitch served ads on every backup stream vaft can use (the 360p one included), so ad breaks showed a loading circle until they ended. Since Dec 2 this is rolling out again for some viewers, mostly for the ad when opening a channel. v68.15.0 tries a stream that was ad-free on exactly that ad (`sitePs4Backup`). If you still get a loading circle during ads, please [open an issue](https://github.com/Helli24/TwitchAdSolutions/issues/new) with the `[AD DEBUG]` console log.
 
-Fork of [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived). The script code is based on [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) v68.5.7 plus the fixes listed below. All update URLs point to this repository.
+Fork of [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived). The script code is based on [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (imported at v68.5.7, merged up to v68.5.105 in 68.18.0) plus the fixes listed below. All update URLs point to this repository.
 
 **Don't combine Twitch specific ad blockers.**
 
@@ -66,6 +66,8 @@ The userscript is recommended: uBlock Origin [may stop applying the scripts](htt
 - Open the uBlock Origin dashboard. Under **My filters** add `twitch.tv##+js(twitch-videoad)`.
 - Under **Settings** enable *I am an advanced user*, click the cog and set `userResourcesLocation` to the resource URL (append it with a space if a URL is already set), e.g. `userResourcesLocation https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js`.
 - Disable and re-enable uBlock Origin (or restart the browser).
+
+**Do not add the script URL under *Filter lists*.** It is a scriptlet resource, not a filter list: added there, uBlock Origin reads each line of code as a filter, which blocks nothing on Twitch and can break other sites ([ryanbr#331](https://github.com/ryanbr/TwitchAdSolutions/issues/331)).
 
 To stop using a script remove the filter and set the URL back to `unset`. Permalinks do not auto update; they are refreshed on every release.
 

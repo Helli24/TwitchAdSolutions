@@ -20,8 +20,8 @@ twitch-brave-fix.js text/javascript
         if (_clipHost === 'clips.twitch.tv' || /^\/[^/]+\/clip\/[^/]+/.test(_clipPath)) return;
     }
     'use strict';
-    const ourVersion = 5;
-    console.log('[TwitchBraveFix-uBO] v1.3.1 loading');
+    const ourVersion = 7;
+    console.log('[TwitchBraveFix-uBO] v1.3.4 loading');
     // Shared version flag with the .user.js variant — whichever has the higher version wins,
     // so a user running both ends up with one active instance instead of duplicate hooks.
     if (typeof window.twitchBraveFixVersion !== 'undefined' && window.twitchBraveFixVersion >= ourVersion) {
@@ -29,7 +29,6 @@ twitch-brave-fix.js text/javascript
         return;
     }
     window.twitchBraveFixVersion = ourVersion;
-
     // Hide navigator.brave before Twitch's bundle runs so navigator.brave.isBrave() can't
     // preemptively flag the session. Brave exposes this property even in Strict shields mode,
     // so it's the most reliable Brave detector. The standard isBrave pattern short-circuits
@@ -42,7 +41,6 @@ twitch-brave-fix.js text/javascript
             });
         }
     } catch (_e) { /* non-configurable on some Brave builds; accept the risk */ }
-
     // Rebrand navigator.userAgentData so in-page JS checking the brands array sees "Google Chrome"
     // instead of "Brave". Twitch can call getHighEntropyValues(['brands']) directly to fingerprint
     // the session — overrides both the sync `brands` getter and the async `getHighEntropyValues`
@@ -75,21 +73,26 @@ twitch-brave-fix.js text/javascript
             }
         }
     } catch (_e) { /* read-only on some builds — fall through */ }
-
     // Diagnostic fetch hook — no recovery path here, just surfaces a single console line
     // when Twitch's gateway rejects an interceptable request with a top-level `errors`
     // field. Tells the user that JS-surface spoofs alone weren't enough for this session
     // and the userscript variant (with GM xhr header retry) is needed. Logs once per page
     // load to avoid spam.
     const realFetch = window.fetch;
-
+    // Exact host + path, not a substring: 'gql.twitch.tv/gql' anywhere in the URL matched a
+    // query string (?r=gql.twitch.tv/gql) or a look-alike host (gql.twitch.tv.example.com),
+    // and the userscript would then retry that request with spoofed headers.
+    const InterceptableHint = /(gql|passport)\.twitch\.tv/i;
     function isInterceptable(url) {
-        if (typeof url !== 'string') return false;
-        return url.indexOf('gql.twitch.tv/gql') !== -1
-            || url.indexOf('gql.twitch.tv/integrity') !== -1
-            || url.indexOf('passport.twitch.tv/integrity') !== -1;
+        if (typeof url !== 'string' || !InterceptableHint.test(url)) return false;
+        let u;
+        try { u = new URL(url, location.href); } catch (_e) { return false; }
+        if (u.protocol !== 'https:' || u.username || u.password) return false;
+        const key = u.hostname + u.pathname;
+        return key === 'gql.twitch.tv/gql'
+            || key === 'gql.twitch.tv/integrity'
+            || key === 'passport.twitch.tv/integrity';
     }
-
     let _errorReported = false;
     async function _checkForErrors(url, response) {
         if (_errorReported || response.status !== 200) return response;
@@ -109,16 +112,14 @@ twitch-brave-fix.js text/javascript
         }
         return response;
     }
-
     window.fetch = function _braveFixFetchUbo(input, init) {
         try {
-            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
             if (!isInterceptable(url)) return realFetch.call(this, input, init);
             return realFetch.call(this, input, init).then(resp => _checkForErrors(url, resp));
         } catch (e) {
             return Promise.reject(e);
         }
     };
-
     console.log('[TwitchBraveFix-uBO] navigator.brave hidden + userAgentData rebranded + diagnostic fetch hook installed');
 })();

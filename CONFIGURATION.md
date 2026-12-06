@@ -50,9 +50,15 @@ Object.keys(localStorage).filter(k => k.startsWith('twitchAdSolutions_')).forEac
 | `twitchAdSolutions_disableReloadCap` | not set | `true` allows unlimited buffer-monitor reloads (risk of reload loops). |
 | `twitchAdSolutions_earlyReloadPollThreshold` | `3` | Playlist polls (~2 s each) of frozen playback before an early reload; `0` disables it. |
 | `twitchAdSolutions_driftCorrectionRate` | `1.1` | Playback rate used to catch up to live after a reload; `0` disables it. |
-| `twitchAdSolutions_softReloadNoStrip` | `true` | Use a soft reload after breaks that stripped no segments. |
 | `twitchAdSolutions_disablePostBreakWedge` | not set | `true` disables the "audio plays, video frozen" recovery after breaks. |
 | `twitchAdSolutions_disableAdSpoofing` | `true` (off) | `false` sends fake "ad watched" events to Twitch. Not recommended. |
 | `twitchAdSolutions_iosSoftReload` | `true` | iPhone/iPad only: soft instead of hard reloads. |
+| `twitchAdSolutions_liveMarkerBreakEnd` | `true` | End a break as soon as Twitch marks the playlist live again after the last ad, instead of waiting ~30 s for the leftover ad markers to age out (68.18.0, from ryanbr). |
+| `twitchAdSolutions_earlyAdRelease` | `true` | Once the live marker is in and 2 live segments follow the ad block, drop the ad block from the served playlist and return to the main stream early (68.18.0, from ryanbr). |
+| `twitchAdSolutions_earlyReleaseSkipReload` | `true` | After a break that was released early, skip the end-of-break reload; the player is reloaded after all if playback has not resumed 4 s later. Needs `earlyAdRelease` (68.18.0, from ryanbr). |
+| `twitchAdSolutions_disableVodAdBlock` | not set | `true` turns off ad blocking on replay (VOD) pages, where client-side ad requests are refused (68.18.0, from ryanbr). |
+| `twitchAdSolutions_disableInAdGapSeek` | not set | `true` turns off the seek past a frozen buffer gap during an ad break. |
+| `twitchAdSolutions_disableOfflineGuard` | not set | `true` lets stall fixes run while the browser reports being offline (by default they wait, so the reload budget is not spent on requests that cannot succeed; 68.18.0, from ryanbr). |
+| `twitchAdSolutions_capturePlaylists` | not set | Diagnostics: `true` keeps redacted playlists around the next ad break for a test fixture (see [DEBUG.md](DEBUG.md#capturing-a-playlist-for-a-test-fixture)). |
 
 Options marked *Fork* exist only in this fork. Details and the reasoning behind each default are in the [CHANGELOG](CHANGELOG.md).

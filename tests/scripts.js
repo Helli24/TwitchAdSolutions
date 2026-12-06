@@ -92,7 +92,8 @@ function loadFormat(format) {
         },
         // Worker scope: declareOptions(self) + the given worker-serialized functions
         loadWorker(functionNames) {
-            const context = vm.createContext({ console: { log() {}, warn() {}, error() {} }, URL });
+            // Web Worker globals the serialized functions use (fetchWithTimeout: AbortController + timers)
+            const context = vm.createContext({ console: { log() {}, warn() {}, error() {} }, URL, AbortController, setTimeout, clearTimeout });
             vm.runInContext(pick(declarations, ['declareOptions', ...functionNames], format.name) + '\ndeclareOptions(globalThis);', context, { filename: format.file });
             return context;
         },

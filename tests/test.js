@@ -66,10 +66,11 @@ function workerTests(format) {
     assert(W.hasAdTags('stitched-ad-12345.ts') === true, 'detects stitched-ad');
     assert(W.hasAdTags('#EXT-X-CUE-OUT:DURATION=30') === true, 'detects EXT-X-CUE-OUT');
     assert(W.hasAdTags('#EXT-X-DATERANGE:CLASS="twitch-stitched-ad"') === true, 'detects twitch-stitched-ad');
-    assert(W.hasAdTags('#EXT-X-DATERANGE:CLASS="twitch-maf-ad"') === true, 'detects twitch-maf-ad');
+    // ryanbr v68.5.44 (merged in 68.18.0): maf-ad and trigger are not ad markers (trigger is on every poll)
+    assert(W.hasAdTags('#EXT-X-DATERANGE:CLASS="twitch-maf-ad"') === false, 'twitch-maf-ad is not an ad signifier');
     assert(W.hasAdTags('#EXT-X-DATERANGE:CLASS="twitch-stitched-mid"') === true, 'detects twitch-stitched-* via prefix');
     // Added upstream (ryanbr "adsignifiers-twitch-trigger") after the old copied tests were written
-    assert(W.hasAdTags('#EXT-X-DATERANGE:CLASS="twitch-trigger"') === true, 'detects twitch-trigger');
+    assert(W.hasAdTags('#EXT-X-DATERANGE:CLASS="twitch-trigger"') === false, 'twitch-trigger is not an ad signifier');
     assert(W.hasAdTags('normal-segment-12345.ts') === false, 'clean segment returns false');
     assert(W.hasAdTags('#EXTINF:2.000,live\nhttps://video.twitch.tv/segment.ts') === false, 'normal m3u8 returns false');
     assert(W.hasAdTags('') === false, 'empty string returns false');
@@ -134,12 +135,16 @@ function workerTests(format) {
         'https://video.twitch.tv/avc-720p60.m3u8'
     ].join('\n');
     const avcSource = { Resolution: '1920x1080', FrameRate: 60, Codecs: 'avc1.64002A,mp4a.40.2', Video: 'chunked' };
-    assertEq(W.getStreamUrlForResolution(ps4Master, avcSource), 'https://video.twitch.tv/hevc-1080p60.m3u8', 'unchanged default: exact resolution wins regardless of codec');
-    assertEq(W.getStreamUrlForResolution(ps4Master, avcSource, true), 'https://video.twitch.tv/avc-source.m3u8', 'sameCodecOnly: an HEVC rendition is skipped, the AVC Source (VIDEO="chunked") is taken');
-    assertEq(W.getStreamUrlForResolution(ps4Master, { Resolution: '1280x720', FrameRate: 60, Codecs: 'avc1.4D401F', Video: '720p60' }, true), 'https://video.twitch.tv/avc-720p60.m3u8', 'sameCodecOnly: exact AVC match');
+    // 68.18.0 (ryanbr merge): every backup ranks same-codec variants first (exact resolution, then the VIDEO group, then
+    // the closest area), then variants without CODECS, then other codec families; replaces the fork's sameCodecOnly flag
+    const codecInfo = newStreamInfo();
+    assertEq(W.getStreamUrlForResolution(ps4Master, avcSource, codecInfo), 'https://video.twitch.tv/avc-source.m3u8', 'an HEVC rendition is skipped, the AVC Source (VIDEO="chunked") is taken');
+    assertEq(W.getStreamUrlForResolution(ps4Master, { Resolution: '1280x720', FrameRate: 60, Codecs: 'avc1.4D401F', Video: '720p60' }, codecInfo), 'https://video.twitch.tv/avc-720p60.m3u8', 'exact AVC match');
     const hevcOnly = ps4Master.split('\n').slice(0, 3).join('\n');
-    assertEq(W.getStreamUrlForResolution(hevcOnly, avcSource, true), 'https://video.twitch.tv/hevc-1080p60.m3u8', 'sameCodecOnly: falls back to the unfiltered choice when no AVC variant exists');
-    assertEq(W.getStreamUrlForResolution(encodingsM3u8, { Resolution: '1920x1080', FrameRate: 30 }, true), 'https://video.twitch.tv/1080p30.m3u8', 'sameCodecOnly without known codecs: unchanged result');
+    assertEq(W.getStreamUrlForResolution(hevcOnly, avcSource, codecInfo), 'https://video.twitch.tv/hevc-1080p60.m3u8', 'falls back to another codec family when no AVC variant exists');
+    assert(codecInfo.LoggedCodecMismatchThisBreak === true, 'the cross-family fallback is logged once per break');
+    assertEq(W.getStreamUrlForResolution(encodingsM3u8, { Resolution: '1920x1080', FrameRate: 30 }, codecInfo), 'https://video.twitch.tv/1080p30.m3u8', 'without known codecs: unchanged result');
+    assertEq(W.getStreamUrlForResolution(ps4Master, avcSource), 'https://video.twitch.tv/avc-source.m3u8', 'works without a streamInfo');
 
     section('parseBackupCandidate (68.15.0)');
     assertDeepEq(W.parseBackupCandidate('site-PS4'), { playerType: 'site', platform: 'ps4', hasPlatformSuffix: true }, "'site-PS4' is site on platform ps4");
@@ -531,7 +536,8 @@ async function mainTests(format) {
         const posted = [];
         const video = { muted: false, readyState: paused ? 0 : 4, paused: paused, ended: false, isConnected: true };
         const player = { isPaused: () => paused, core: { paused: paused, state: {} }, pause() {}, play() { return Promise.resolve(); }, getHTMLVideoElement: () => video };
-        const ctx = format.loadMain(['isRecoveryReloadKind', 'doTwitchPlayerTask'], {
+        const ctx = format.loadMain(['isRecoveryReloadKind', 'doTwitchPlayerTask', 'isFixedQualityPreference'], {
+            describeFfzForLog: () => '',// ryanbr diagnostics (merged in 68.18.0)
             console: { log: (m) => logs.push(String(m)) },
             getPlayerAndState: () => ({ player, state: { setSrc: (options) => srcCalls.push(options) } }),
             playerBufferState: { userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0, lastReloadDesc: '' },
@@ -576,6 +582,7 @@ async function mainTests(format) {
             setTimeout: (fn, ms) => { const id = clock.nextId++; clock.timers.set(id, { at: clock.now + ms, fn }); return id; },
             clearTimeout: (id) => clock.timers.delete(id),
             document: doc,
+            isDocumentHidden: () => doc.hidden,
             getPlayerAndState: () => {
                 counts.ticks++;
                 if (options.throwOnTick && counts.ticks === options.throwOnTick) throw new Error('simulated failure inside a tick');
@@ -647,6 +654,9 @@ async function mainTests(format) {
         const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
             setTimeout: () => 1, clearTimeout() {},
             document: { hidden: false, pictureInPictureElement: null, addEventListener() {} },
+            isDocumentHidden: () => false,
+            trackAdBreakStall() {},
+            isOfflineNow: () => false, logOfflineSkip() {}, logRecoveryOutcome() {},
             getPlayerAndState: () => ({ player, state }),
             checkUnhookedPlayerWorker() {}, checkAdWatchdog() {}, checkPlayerErrorRecovery() {},
             isActivelyStrippingAds: true,
@@ -892,7 +902,12 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession',
+        // ryanbr worker functions (merged in 68.18.0)
+        'absolutizePlaylistUris', 'describeVariant', 'noteBackupCommit', 'describeReleaseJump', 'fetchWithTimeout',
+        'removeClientSideAdSlotMarkers', 'getDeclaredAdWindow', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'earlyReleasePlaylist',
+        'applyEarlyAdRelease', 'reportUnmarkedAdSegments', 'getPlaylistEdgeMs', 'redactPlaylistForCapture', 'capturePostPoll',
+        'armCaptureForCsai', 'capturePlaylistPoll', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -952,6 +967,10 @@ async function backupTests(format) {
     };
 
     W.AndroidBackups = false;// the sections before 68.17.0 describe the order without the Android types; tested in their own section
+    // 68.18.0 (ryanbr merge): channel_home_live and dashboard follow site; site-PS4 stays out of the list (prepended by SitePs4Backup)
+    assertDeepEq(W.BackupPlayerTypes, ['site', 'channel_home_live', 'dashboard', 'popout', 'mobile_web', 'embed'], 'default backup player types');
+    // The sections below were written for the four web types; the two new ones only lengthen every expected order
+    W.BackupPlayerTypes = ['site', 'popout', 'mobile_web', 'embed'];
     section('picture-by-picture backup (68.12.2)');
     // Autoplay clean (the usual case): picture-by-picture is never requested
     let info = newTrackedStream();

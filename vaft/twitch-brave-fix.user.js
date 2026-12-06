@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (twitch-brave-fix)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      1.3.1
+// @version      1.4.0
 // @description  Bypass Brave fingerprint detection on Twitch GQL/integrity requests by retrying via GM_xmlHttpRequest with header spoofs (Sec-Ch-Ua brand rewrite from Brave to Google Chrome with synthetic fallback when userAgentData hidden, Sec-Ch-Ua-Platform, Sec-Ch-Ua-Mobile, Firefox User-Agent, explicit Origin/Referer/Host, Accept-Language). Also hides navigator.brave and rebrands navigator.userAgentData.brands / getHighEntropyValues from "Brave" to "Google Chrome" so Twitch JS can't preemptively flag the session. Per-request retry: each interceptable request goes native first, sniffs for `errors` in the response body, and retries that specific request via GM xhr if needed — fixes occasional fingerprint-driven failures (e.g. Brave login on www.twitch.tv) without paying the GM xhr tax on every successful request. Companion to vaft / video-swap-new. A uBlock Origin scriptlet variant (twitch-brave-fix-ublock-origin.js) is also available but covers JS-surface spoofs only — the GM xhr header-retry path is userscript-exclusive (Tampermonkey / Violentmonkey / Greasemonkey 4+).
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/twitch-brave-fix.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/twitch-brave-fix.user.js
@@ -27,8 +27,8 @@
         if (_clipHost === 'clips.twitch.tv' || /^\/[^/]+\/clip\/[^/]+/.test(_clipPath)) return;
     }
     'use strict';
-    const ourVersion = 5;
-    console.log('[TwitchBraveFix] v1.3.1 loading');
+    const ourVersion = 7;
+    console.log('[TwitchBraveFix] v1.3.4 loading');
     if (typeof window.twitchBraveFixVersion !== 'undefined' && window.twitchBraveFixVersion >= ourVersion) {
         console.log('[TwitchBraveFix] CONFLICT: skipped — another instance already active (v' + window.twitchBraveFixVersion + ')');
         return;
@@ -89,11 +89,19 @@
 
     const realFetch = window.fetch;
 
+    // Exact host + path, not a substring: 'gql.twitch.tv/gql' anywhere in the URL matched a
+    // query string (?r=gql.twitch.tv/gql) or a look-alike host (gql.twitch.tv.example.com),
+    // and the userscript would then retry that request with spoofed headers.
+    const InterceptableHint = /(gql|passport)\.twitch\.tv/i;
     function isInterceptable(url) {
-        if (typeof url !== 'string') return false;
-        return url.indexOf('gql.twitch.tv/gql') !== -1
-            || url.indexOf('gql.twitch.tv/integrity') !== -1
-            || url.indexOf('passport.twitch.tv/integrity') !== -1;
+        if (typeof url !== 'string' || !InterceptableHint.test(url)) return false;
+        let u;
+        try { u = new URL(url, location.href); } catch (_e) { return false; }
+        if (u.protocol !== 'https:' || u.username || u.password) return false;
+        const key = u.hostname + u.pathname;
+        return key === 'gql.twitch.tv/gql'
+            || key === 'gql.twitch.tv/integrity'
+            || key === 'passport.twitch.tv/integrity';
     }
 
     // Spoof values are derived from navigator.userAgent / navigator.userAgentData, which don't
@@ -167,9 +175,22 @@
         return headers;
     }
 
+    // Two statuses the Response constructor refuses, both reachable here:
+    //   - 101/204/205/304 are null-body statuses, and responseText for those is '' rather than
+    //     null, which throws a TypeError. The caller's try/catch then treats a retry that
+    //     actually SUCCEEDED as a failure and returns the errored original response instead.
+    //   - a status outside 200-599 (GM reports 0 for a network-level failure, and `|| 0` made
+    //     that explicit) throws a RangeError and cannot be represented as a Response at all.
+    // The first is now built correctly; the second is surfaced as a clear failure for the same
+    // caller to fall back on, instead of an incidental RangeError from the constructor.
     function gmRespToFetchResp(gmResp) {
-        return new Response(gmResp.responseText || '', {
-            status: gmResp.status || 0,
+        const status = gmResp.status || 0;
+        if (!(status >= 200 && status <= 599)) {
+            throw new Error('GM response carries no usable HTTP status (' + status + ')');
+        }
+        const nullBodyStatus = status === 101 || status === 204 || status === 205 || status === 304;
+        return new Response(nullBodyStatus ? null : (gmResp.responseText || ''), {
+            status: status,
             statusText: gmResp.statusText || '',
             headers: parseRawHeaders(gmResp.responseHeaders),
         });
@@ -212,8 +233,11 @@
         headers['User-Agent'] = SPOOF.firefoxUA;
         headers['Accept-Language'] = 'en-US,en;q=0.9';
         headers['Referer'] = 'https://www.twitch.tv/';
-        headers['Origin'] = 'https://www.twitch.tv/';
-        headers['Host'] = 'gql.twitch.tv';
+        // An Origin carries no path, so no trailing slash: real browsers send exactly this.
+        headers['Origin'] = 'https://www.twitch.tv';
+        // The request's own host. This was 'gql.twitch.tv' for every retry, including
+        // passport.twitch.tv/integrity, whose retry then named the wrong host.
+        try { headers['Host'] = new URL(url).host; } catch (_e) { /* leave Host unset */ }
         return new Promise((resolve, reject) => {
             gmXhr({
                 method: method || 'GET',
@@ -249,11 +273,10 @@
             return gmRespToFetchResp(gmResp);
         } catch (e) {
             console.log('[TwitchBraveFix] GM_xmlHttpRequest retry failed; returning original errored response:', (e && e.message) || e);
-            return new Response(bodyTextResp, {
-                status: response.status,
-                statusText: response.statusText,
-                headers: response.headers,
-            });
+            // The original itself, untouched: its body was read from a clone above, so it is still
+            // unread. Rebuilding it lost url, redirected and type, and needed a null-body-status
+            // guard so a 204/304 could not throw out of this catch; returning it needs neither.
+            return response;
         }
     }
 
@@ -262,7 +285,7 @@
     // "fetch never throws synchronously, always returns a Promise" contract for any caller
     // using `.catch()` without a preceding `.then()`.
     async function _interceptedFetch(input, init) {
-        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
         const method = (init && init.method) || (input && input.method) || 'GET';
         const headers = collectHeaders(input, init);
         // Capture the body lazily — for Request inputs we hold a pre-fetch clone since the
@@ -275,7 +298,7 @@
 
     window.fetch = function _braveFixFetch(input, init) {
         try {
-            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
             if (!isInterceptable(url)) {
                 return realFetch.call(this, input, init);
             }

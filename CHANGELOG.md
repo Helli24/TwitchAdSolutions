@@ -1,3 +1,29 @@
+## v68.18.0 (2026-12-06)
+
+First merge of [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) since the import at v68.5.7: 182 upstream commits, vaft 68.5.8 to 68.5.105 (details in [ryanbr's CHANGELOG](https://github.com/ryanbr/TwitchAdSolutions/blob/master/CHANGELOG.md)). Every fork feature is kept.
+
+### Added (from ryanbr)
+- **Two more full-quality backup types**, `channel_home_live` and `dashboard`, tried right after `site` (68.5.100).
+- **Early end of a break**: a break ends on Twitch's live marker (`liveMarkerBreakEnd`), the finished ad block is dropped from the served playlist (`earlyAdRelease`) and the end-of-break reload is skipped after such a release (`earlyReleaseSkipReload`, reloads after all if playback has not resumed 4 s later). All three default on, opt-out in [CONFIGURATION.md](CONFIGURATION.md).
+- **Stuck-picture recovery during a break**: decoder nudge and seek past a buffer gap after an early release; offline guard (no reload budget spent while the browser is offline).
+- **Replay (VOD) ad blocking** (`disableVodAdBlock` to turn it off), `twitch-maf-ad` DATERANGE removal (stops the shrunken-corner ad layout), 8 s timeouts on backup fetches, a playlist that fails processing is served unmodified.
+- **Diagnostics**: declared ad length, pod progress, browser line, playback stall time per break, commit reasons, freeze start/end, FFZ state on reloads; opt-in playlist capture (`capturePlaylists`) and the `tools/` capture helpers (see [DEBUG.md](DEBUG.md)).
+
+### Changed (from ryanbr)
+- **Backup variant choice for every backup type**: same codec family first, then the `VIDEO` group name, then variants without codec info, other codec families last. Replaces the fork's site-PS4-only `sameCodecOnly` rule (same result for site-PS4).
+- `twitch-maf-ad` and `twitch-trigger` are no longer ad signifiers (they never matched; `twitch-trigger` is on every playlist).
+- Auto quality survives the reload after an ad (68.5.103); the "Blocking ads" banner is no longer rewritten on every poll.
+- `softReloadNoStrip` is removed (it never had an effect, ryanbr 68.5.55).
+
+### Merge decisions
+- **site-PS4 stays the fork's**: not in `BackupPlayerTypes`, prepended on prerolls and on ads within 90 s of the stream start (ryanbr lists it first and drops it on every midroll).
+- **ryanbr's 20 s last-resort hold** (only the committed backup is fetched while every type has ads) is only active with `keepBackupSessions=false`. With the fork default, kept sessions already avoid a new token per poll and every type stays probed, so a type whose ad ends is taken at once.
+- Duplicate implementations of fork fixes that ryanbr had ported (stream pruning while paused, recovery-segment age guard, no pin of an ad-laden backup, the every-backup-has-ads stall skip) were reduced to one copy each.
+- The uBlock file is generated from the userscript (header and host check aside), so the two are identical code.
+
+### Tests
+- 831 checks: new default backup order, codec tiering via the new signature, maf-ad/trigger no longer signifiers, worker scope with `AbortController` and timers (as in a real worker). ryanbr's `tests/test-shipped.js` is not adopted (it reads the removed `vaft_testing`, `video-swap-new` and `strip` files).
+
 ## v68.17.0 (2026-12-05)
 
 ### Added

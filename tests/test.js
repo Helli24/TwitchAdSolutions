@@ -58,7 +58,7 @@ function workerTests(format) {
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
         'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'processM3U8'
+        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
 
@@ -925,7 +925,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -1402,6 +1402,68 @@ async function backupTests(format) {
     assert(!requested.some((t) => t.endsWith('-android')), 'opt-out: no Android type is requested');
     await breakEnd(info, 9310);
     W.AndroidBackups = false;
+
+    section('break ends on the live marker (68.19.0, from ryanbr 68.5.76)');
+    // After the last ad Twitch adds a twitch-stream-source DATERANGE with STREAM-SOURCE="live" but keeps the ad
+    // block (and its markers) in the window for another 20-30s
+    const adStart = Date.parse('2026-12-06T16:00:00.000Z');
+    const markerPlaylist = (seq, ads, lives, opts = {}) => {
+        const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:' + seq,
+            '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="' + new Date(adStart).toISOString() + '",DURATION=30.0,X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"'];
+        if (opts.marker !== false) {
+            lines.push('#EXT-X-DATERANGE:ID="source-' + seq + '",CLASS="twitch-stream-source",START-DATE="' + new Date(adStart + (opts.markerOffset ?? 30000)).toISOString() + '",STREAM-SOURCE="live"');
+        }
+        if (opts.laterAd) {
+            lines.push('#EXT-X-DATERANGE:ID="stitched-ad-2",CLASS="twitch-stitched-ad",START-DATE="' + new Date(adStart + 60000).toISOString() + '",DURATION=30.0,X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"');
+        }
+        for (let k = 0; k < ads + lives; k++) {
+            const isAd = k < ads;
+            lines.push('#EXTINF:2.000,' + (isAd ? 'Amazon|1' : 'live'));
+            lines.push('https://native.invalid/' + (isAd ? 'held' : 'live') + '-' + (seq + k) + '.ts');
+        }
+        return lines.join('\n');
+    };
+    assertEq(W.LiveMarkerBreakEnd, true, 'on by default');
+    assertEq(W.getLiveResumeMs(markerPlaylist(10, 3, 4)), adStart + 30000, 'the live marker after the last ad is the return to live');
+    assertEq(W.getLiveResumeMs(markerPlaylist(10, 3, 4, { markerOffset: -5000 })), 0, 'a live marker from before the ad does not count');
+    assertEq(W.getLiveResumeMs(markerPlaylist(10, 3, 4, { laterAd: true })), 0, 'a later ad supersedes the return to live');
+    assertEq(W.getLiveResumeMs(markerPlaylist(10, 3, 4, { marker: false })), 0, 'no marker: still in the ad');
+    assertEq(W.getLiveMarkerAdOver(markerPlaylist(10, 3, 4), 4).over, true, 'marker and 4 live segments behind the held block: the ad is over');
+    assertEq(W.getLiveMarkerAdOver(markerPlaylist(10, 3, 3), 4).over, false, 'only 3 live segments: not yet');
+    assertDeepEq(W.getHeldAdSegmentUrls(markerPlaylist(10, 2, 4)), ['https://native.invalid/held-10.ts', 'https://native.invalid/held-11.ts'], 'the held ad segment URLs');
+    // The real processM3U8: a break on a clean autoplay backup, then the live marker
+    const markerBreak = async (opts) => {
+        const markerInfo = newTrackedStream();
+        adTypes = new Set();
+        logs.length = 0;
+        await W.processM3U8(variantUrl, markerPlaylist(20, 3, 0, { marker: false }), realFetch);
+        for (let k = 1; k <= 3; k++) {
+            await W.processM3U8(variantUrl, markerPlaylist(20, 3, 3 + k, opts), realFetch);
+        }
+        return markerInfo;
+    };
+    W.AdSegmentCache = new Map();
+    let markerInfo = await markerBreak();
+    assertEq(markerInfo.IsShowingAd, false, 'three polls with the live marker end the break while the ad markers are still there');
+    assert(logs.some((l) => l.includes('Playlist marked live after the last ad') && l.includes('LiveMarkerBreakEnd')), 'it is logged once');
+    assert(logs.some((l) => l.includes('Finished blocking ads')), 'the break finishes as usual');
+    assert(W.AdSegmentCache.has('https://native.invalid/held-20.ts'), 'the held ad segments are answered with a blank segment');
+    logs.length = 0;
+    await W.processM3U8(variantUrl, markerPlaylist(20, 3, 7), realFetch);
+    assertEq(markerInfo.IsShowingAd, false, 'the leftover markers after the break do not start a new break');
+    assert(!logs.some((l) => l.includes('Ad detected')), 'no second break is detected');
+    await W.processM3U8(variantUrl, markerPlaylist(20, 3, 7, { laterAd: true }), realFetch);
+    assertEq(markerInfo.IsShowingAd, true, 'a new ad after the live marker is detected as usual');
+    await breakEnd(markerInfo, 40);
+    // without the marker (and with the opt-out) the break waits for the markers to go
+    markerInfo = await markerBreak({ marker: false });
+    assertEq(markerInfo.IsShowingAd, true, 'no live marker: the break goes on while the ad markers are there');
+    await breakEnd(markerInfo, 50);
+    W.LiveMarkerBreakEnd = false;
+    markerInfo = await markerBreak();
+    assertEq(markerInfo.IsShowingAd, true, 'opt-out: the break waits for the leftover markers as before');
+    W.LiveMarkerBreakEnd = true;
+    await breakEnd(markerInfo, 60);
 
     section('site-PS4 backup (68.15.0)');
     // Since Dec 2 every web backup type can carry the preroll; site on platform ps4 was clean on prerolls

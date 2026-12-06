@@ -1,3 +1,11 @@
+## v68.19.0 (2026-12-06)
+
+### Changed
+- **An ad break ends when Twitch marks the stream live again** (`liveMarkerBreakEnd`, default on) — ported from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) 68.5.76 (`LiveMarkerBreakEnd`, `getLiveMarkerAdOver`). After the last ad Twitch adds a `twitch-stream-source` DATERANGE with `STREAM-SOURCE="live"` at the moment the ad ends, but keeps the ad block and its markers in the playlist for another 20–30 s, and vaft treated the break as running until they left. Now a poll counts as clean once that live marker follows the last ad and 4 live segments follow the held ad block, so the usual three clean polls end the break ~20–30 s sooner; in a break where every backup carries ads, that is 20–30 s less frozen or black picture. The held ad segments are answered with a blank segment, the leftover markers cannot start a second break, and a new ad supersedes the marker and is detected as usual. Log: `Playlist marked live after the last ad, N live segments behind the held ad block — …`. ryanbr's early release (dropping the held block from the served playlist) is not ported: vaft still reloads the player at the end of a break, where it would save at most one or two polls. Opt-out: `twitchAdSolutions_liveMarkerBreakEnd=false`. vaft only
+
+### Tests
+- 907 checks: the return to live (after the last ad, an older marker, a later ad, no marker), the 4-live-segment rule, the held segment URLs, and the real `processM3U8` through a break ending on the marker, leftovers after it, a new ad after the marker, no marker and the opt-out. Each change was checked by reverting it: every revert fails the suite.
+
 ## v68.18.0 (2026-12-06)
 
 ### Fixed

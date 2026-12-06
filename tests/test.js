@@ -564,6 +564,30 @@ async function mainTests(format) {
     rl.ctx.doTwitchPlayerTask(false, true);
     assert(rl.logs.join('|').endsWith('Reloading Twitch player (soft)'), 'a reload without a kind logs as before');
 
+    // 68.18.0 (from ryanbr#342): a reload under Auto quality leaves the saved preference on Auto
+    const qualityReload = (saved) => {
+        const store = { 'video-quality': saved };
+        const writes = [];
+        const video = { muted: false, readyState: 4, paused: false, ended: false, isConnected: true };
+        const player = { isPaused: () => false, core: { paused: false, state: { quality: { group: '480p30' } } }, pause() {}, play() { return Promise.resolve(); }, getHTMLVideoElement: () => video };
+        const ctx = format.loadMain(['isRecoveryReloadKind', 'isFixedQualityPreference', 'doTwitchPlayerTask'], {
+            getPlayerAndState: () => ({ player, state: { setSrc() {} } }),
+            playerBufferState: { userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0, lastReloadDesc: '' },
+            document: { pictureInPictureElement: null, addEventListener() {}, removeEventListener() {}, getElementsByTagName: () => [] },
+            localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { writes.push([k, v]); store[k] = v; } },
+            getPlayerVideoElement: () => video,
+            postTwitchWorkerMessage() {},
+            localStorageHookFailed: false,
+            iosSoftReload: false,
+            RecoverFromSilentMute: true,
+            setTimeout: () => 1
+        });
+        ctx.doTwitchPlayerTask(false, true, 'worker-recovery');
+        return writes.filter(([k]) => k === 'video-quality');
+    };
+    assertDeepEq(qualityReload('{"default":"auto"}'), [], 'Auto: the playing rendition is not written over the preference');
+    assertDeepEq(qualityReload('{"default":"chunked"}'), [['video-quality', '{"default":"480p30"}']], 'a fixed quality: the playing rendition is saved for the reload, as before');
+
     // Fork: one buffer monitor chain (68.12.1, ryanbr/TwitchAdSolutions#267). Runs the real
     // monitorPlayerBuffering with fake timers; with no player found, a tick only does the cheap parts.
     section('buffer monitor scheduling');
@@ -668,6 +692,15 @@ async function mainTests(format) {
     const adLadenText = bannerCtx.adblockBannerText({ hasAds: true, isMidroll: false, activeBackupPlayerType: 'embed', allBackupsAdLaden: true });
     assert(adLadenText.startsWith('Blocking ads — Twitch has ads on every stream right now'), 'every backup type ad-laden: the banner explains the black picture');
     assert(!adLadenText.includes('(embed)'), 'every backup type ad-laden: no backup type name');
+
+    section('Auto quality across reloads (68.18.0, from ryanbr#342)');
+    const q = format.loadMain(['isFixedQualityPreference'], {});
+    assertEq(q.isFixedQualityPreference('{"default":"auto"}'), false, 'Auto is not a fixed quality: the playing rendition is not saved');
+    assertEq(q.isFixedQualityPreference('{"default":"chunked"}'), true, 'Source is fixed');
+    assertEq(q.isFixedQualityPreference('{"default":"720p60"}'), true, '720p60 is fixed');
+    assertEq(q.isFixedQualityPreference(null), false, 'nothing saved: not fixed');
+    assertEq(q.isFixedQualityPreference('not json'), false, 'unreadable: not fixed');
+    assertEq(q.isFixedQualityPreference('{"default":" AUTO "}'), false, 'Auto in any spelling');
 
     section('update notice (68.16.1)');
     const upd = format.loadMain(['updateNoticeFor'], {});
@@ -1145,8 +1178,13 @@ async function backupTests(format) {
     assertEq(W.shouldKeepAdLadenSession(keepInfo({ IsMidroll: false, BackupSessionAdSince: adsFor(61000) }), 'autoplay', keepNow), false, 'preroll: autoplay is replaced after 60s as before');
     assertEq(W.shouldKeepAdLadenSession(keepInfo({ CreatedAt: keepNow - 80000, BackupSessionAdSince: adsFor(61000) }), 'autoplay', keepNow), false, 'midroll within the cold-start window: replaced after 60s as before');
     assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(70000) }), 'autoplay', keepNow), false, 'ads since before this break: replaced');
+    assertEq(W.FreshProbeIntervalMs, 15000, '68.18.0: one fresh session every 15s');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000), LastFreshProbeAt: keepNow - 5000 }), 'site', keepNow), true, '68.18.0: 5s after the last replacement site is kept');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000), LastFreshProbeAt: keepNow - 16000 }), 'site', keepNow), false, '68.18.0: 16s after the last replacement site gets a new session');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ IsMidroll: false, BackupSessionAdSince: adsFor(61000), LastFreshProbeAt: keepNow - 5000 }), 'autoplay', keepNow), true, '68.18.0: preroll: autoplay waits its turn too');
     W.StaggeredBackupSessions = false;
     assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000) }), 'autoplay', keepNow), false, 'opt-out: autoplay is replaced after 60s');
+    assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(61000), LastFreshProbeAt: keepNow - 5000 }), 'site', keepNow), false, 'opt-out: every session is replaced after 60s, no rate limit');
     W.StaggeredBackupSessions = true;
     W.KeepBackupSessions = false;
     assertEq(W.shouldKeepAdLadenSession(keepInfo({ BackupSessionAdSince: adsFor(1000) }), 'autoplay', keepNow), false, 'KeepBackupSessions off: nothing is kept');
@@ -1162,8 +1200,14 @@ async function backupTests(format) {
     requested.length = 0;
     logs.length = 0;
     await W.processM3U8(variantUrl, nativeAds(7501), realFetch);
-    assertDeepEq([...requested].sort(), ['embed', 'mobile_web', 'popout', 'site'], 'midroll, every type ad-laden for 61s: only the four Source types get a new session');
+    assertDeepEq(requested, ['site'], '68.18.0: midroll, every type ad-laden for 61s: one Source type gets a new session, autoplay and picture-by-picture are kept');
     assertEq(logs.filter((l) => l.includes('kept past 60s of ads')).length, 1, 'keeping past 60s is logged once per break');
+    requested.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(7501), realFetch);
+    assertEq(requested.length, 0, '68.18.0: within 15s of the last replacement no other session is replaced');
+    info.LastFreshProbeAt = Date.now() - W.FreshProbeIntervalMs - 1000;
+    await W.processM3U8(variantUrl, nativeAds(7501), realFetch);
+    assertDeepEq(requested, ['popout'], '68.18.0: 15s later the next type gets a new session');
     adTypes = new Set(['site', 'popout', 'mobile_web', 'embed', 'picture-by-picture']);
     logs.length = 0;
     await W.processM3U8(variantUrl, nativeAds(7502), realFetch);
@@ -1171,6 +1215,31 @@ async function backupTests(format) {
     assert(logs.some((l) => /Backup session \(autoplay\) became clean after \d+s of ads/.test(l)), 'its recovery is logged');
     await breakEnd(info, 7510);
     assertEq(info.LoggedWholeBreakKeepThisBreak, false, 'break end re-arms the log');
+
+    section('break end and recovery replay (68.18.0)');
+    // Field log (v120): ad-laden sessions of a preroll were kept 19 minutes and replaced only at the next break
+    info = newTrackedStream();
+    adTypes = new Set([...allSourceTypes, 'picture-by-picture']);
+    await W.processM3U8(variantUrl, nativeAds(7700), realFetch);
+    assert(Object.keys(info.BackupSessionAdSince).length >= 6, 'every ad-laden session is marked');
+    await breakEnd(info, 7710);
+    assertEq(Object.keys(info.BackupSessionAdSince).length, 0, 'break end clears the ad marks');
+    assert(['site', 'popout', 'mobile_web', 'embed'].every((t) => !info.BackupEncodingsM3U8Cache[t]), 'break end drops the ad-laden sessions');
+    // Field logs (v120): while every backup type carried ads, 3 cached live segments were replayed 19 times (a loop with sound)
+    W.AdSegmentCache = new Map();
+    const loop = newTrackedStream();
+    W.stripAdSegments(mediaPlaylist('native.invalid', 600, ['live', 'live', 'Amazon|1']), false, loop);
+    assertEq(loop.RecoverySegments.length, 2, 'live segments fill the recovery cache');
+    loop.AllBackupsAdLaden = true;
+    logs.length = 0;
+    let looped = W.stripAdSegments(mediaPlaylist('native.invalid', 603, ['Amazon|1', 'Amazon|1']), false, loop);
+    assert(!looped.includes('live-600.ts'), 'every backup ad-laden: the cached seconds are not replayed');
+    assertDeepEq(loop.RecoverySegments, [], 'every backup ad-laden: the cache is dropped');
+    assert(logs.some((l) => l.includes('Not replaying recovery segments')), 'it is logged');
+    loop.AllBackupsAdLaden = false;
+    W.stripAdSegments(mediaPlaylist('native.invalid', 605, ['live', 'live', 'Amazon|1']), false, loop);
+    looped = W.stripAdSegments(mediaPlaylist('native.invalid', 608, ['Amazon|1', 'Amazon|1']), false, loop);
+    assert(looped.includes('live-605.ts'), 'with a clean backup type somewhere the short replay works as before');
 
     section('clean active backup and warm backup (68.14.0)');
     // Field log (v112): clean site committed, then autoplay 2s later because autoplay is probed first

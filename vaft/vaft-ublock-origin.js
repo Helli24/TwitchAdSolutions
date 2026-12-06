@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 120;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 121;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -121,6 +121,7 @@ twitch-videoad.js text/javascript
         scope.PictureByPictureBackup = true;// Fork default: when every other backup type (autoplay included) carries ads, also try the 'picture-by-picture' player type (Twitch's mini player, 360p) as the very last one. Only together with PreferLowQualityBackup or LowQualityFirst. Opt-out: twitchAdSolutions_pictureByPictureBackup=false
         scope.KeepBackupSessions = true;// Fork default: keep an ad-laden backup session (its access token) instead of requesting a new one on every poll. Since Nov 2026 every new session starts with its own preroll, so a new token per poll kept every backup inside a preroll. A session is replaced only after BackupSessionMaxAdAgeMs. Opt-out: twitchAdSolutions_keepBackupSessions=false
         scope.BackupSessionMaxAdAgeMs = 60000;// Fork: an ad-laden backup session younger than this is kept (its preroll can still run out); an older one is replaced by a new access token
+        scope.FreshProbeIntervalMs = 15000;// Fork (68.18.0, StaggeredBackupSessions): past BackupSessionMaxAdAgeMs of ads, one ad-laden session per this interval gets a new token instead of all at once every 60s
         scope.WarmBackup = false;// Fork, opt-in test: keep one 360p (autoplay) backup session alive in the background so its own preroll is over when a midroll starts. Enable: twitchAdSolutions_warmBackup=true
         scope.WarmBackupPollMs = 30000;// Fork: how often the warm backup session's playlist is fetched (text only)
         scope.SitePs4Backup = true;// Fork default (from ryanbr v68.5.23): on a preroll or an ad within ColdStartWindowMs of the stream session's start, probe 'site' on platform ps4 first (full quality). Measured clean on prerolls (twizen 41/41, ryanbr 2/2); dirty on midrolls, so it is not probed there. Opt-out: twitchAdSolutions_sitePs4Backup=false
@@ -210,6 +211,8 @@ twitch-videoad.js text/javascript
             LoggedWarmCleanThisBreak: false,
             LoggedSitePs4ThisBreak: false,
             LoggedWholeBreakKeepThisBreak: false,
+            LastFreshProbeAt: 0,// Fork (68.18.0): when an ad-laden backup session was last replaced (one per FreshProbeIntervalMs)
+            LoggedNoRecoveryReplayThisBreak: false,
             LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
             LoggedFastPictureByPictureThisBreak: false,
             LoggedAndroidBackupsThisBreak: false,
@@ -1064,6 +1067,17 @@ twitch-videoad.js text/javascript
             const recoveryAgeMs = Date.now() - (streamInfo.RecoverySegmentsAt || 0);
             if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0 && recoveryAgeMs > RecoverySegmentsMaxAgeMs) {
                 console.log('[AD DEBUG] Recovery segments are ' + Math.round(recoveryAgeMs / 1000) + 's old — not replaying them (segments that old fail to load)');
+                streamInfo.RecoverySegments = [];
+                streamInfo.RecoveryStartSeq = undefined;
+            }
+            // Fork (68.18.0): while every backup type carries ads, the next live segment is minutes away, so the
+            // cached seconds would loop with sound for up to RecoverySegmentsMaxAgeMs (field logs, v120: 3 segments
+            // replayed 19 times). The picture holds instead, and the banner says why.
+            if (streamInfo.AllBackupsAdLaden && streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
+                if (!streamInfo.LoggedNoRecoveryReplayThisBreak) {
+                    streamInfo.LoggedNoRecoveryReplayThisBreak = true;
+                    console.log('[AD DEBUG] Not replaying recovery segments — every backup type carries ads, the same seconds would loop; the picture holds until a clean backup or the end of the break');
+                }
                 streamInfo.RecoverySegments = [];
                 streamInfo.RecoveryStartSeq = undefined;
             }
@@ -1964,11 +1978,12 @@ twitch-videoad.js text/javascript
                                         keepAdLadenSession = true;
                                         if (Date.now() - streamInfo.BackupSessionAdSince[playerType] >= BackupSessionMaxAdAgeMs && !streamInfo.LoggedWholeBreakKeepThisBreak) {
                                             streamInfo.LoggedWholeBreakKeepThisBreak = true;
-                                            console.log('[AD DEBUG] Backup session (' + playerType + ') kept past ' + Math.round(BackupSessionMaxAdAgeMs / 1000) + 's of ads — ' + WholeBreakSessionTypes.join(' and ') + ' keep their session for the whole midroll (StaggeredBackupSessions), the other types are still replaced');
+                                            console.log('[AD DEBUG] Backup sessions kept past ' + Math.round(BackupSessionMaxAdAgeMs / 1000) + 's of ads — ' + (streamInfo.IsMidroll ? WholeBreakSessionTypes.join(' and ') + ' for the whole midroll, ' : '') + 'one session gets a new token every ' + Math.round(FreshProbeIntervalMs / 1000) + 's (StaggeredBackupSessions)');
                                         }
                                     } else if (hasAdTags(m3u8Text) && KeepBackupSessions) {
                                         // Fork (diagnostic, 68.15.2): field log #36 had no trace of these replacements
                                         streamInfo.BackupSessionReplacedAt[playerType] = Date.now();
+                                        streamInfo.LastFreshProbeAt = Date.now();
                                         console.log('[AD DEBUG] Backup session (' + playerType + ') replaced after ' + Math.round((Date.now() - streamInfo.BackupSessionAdSince[playerType]) / 1000) + 's of ads (session ' + Math.round((Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || streamInfo.BackupSessionAdSince[playerType])) / 1000) + 's old) — requesting a new session');
                                     }
                                 }
@@ -2267,6 +2282,12 @@ twitch-videoad.js text/javascript
                 streamInfo.LoggedFastPictureByPictureThisBreak = false;
                 streamInfo.LoggedAndroidBackupsThisBreak = false;
                 streamInfo.BackupSessionReplacedAt = Object.create(null);
+                // Fork (68.18.0): ad-laden backup sessions belong to this break; the next break starts with new ones
+                for (const type of Object.keys(streamInfo.BackupSessionAdSince)) {
+                    streamInfo.BackupEncodingsM3U8Cache[type] = null;
+                    delete streamInfo.BackupSessionAdSince[type];
+                }
+                streamInfo.LoggedNoRecoveryReplayThisBreak = false;
                 // Fork: recovery segments belong to this break; a later break must not replay them
                 streamInfo.RecoverySegments = [];
                 streamInfo.RecoveryStartSeq = undefined;
@@ -2393,8 +2414,23 @@ twitch-videoad.js text/javascript
         if (now - adSince < BackupSessionMaxAdAgeMs) {
             return true;
         }
+        if (!StaggeredBackupSessions) {
+            return false;
+        }
+        // A session whose ads started before this break is stale (field log, v120: ad-laden sessions of a preroll
+        // were kept for 19 minutes and replaced only at the next break)
+        if (streamInfo.AdBreakStartedAt && adSince < streamInfo.AdBreakStartedAt) {
+            return false;
+        }
         const coldStart = (now - (streamInfo.CreatedAt || 0)) < ColdStartWindowMs;
-        return !!(StaggeredBackupSessions && streamInfo.IsMidroll && !coldStart && WholeBreakSessionTypes.includes(playerType) && streamInfo.AdBreakStartedAt && adSince >= streamInfo.AdBreakStartedAt);
+        if (streamInfo.IsMidroll && !coldStart && WholeBreakSessionTypes.includes(playerType)) {
+            return true;
+        }
+        // Fork (68.18.0): one replacement per FreshProbeIntervalMs instead of every type at once every 60s. Five field
+        // logs (#36, v117-v120): a new session was clean at the first replacement after Twitch's ad window ended
+        // (61s, 62s, 66s, 180s), never earlier, so checking more often finds that moment sooner; replacing every type
+        // at once only cost tokens (18 in 3 minutes).
+        return (now - (streamInfo.LastFreshProbeAt || 0)) < FreshProbeIntervalMs;
     }
     // Fork (site-PS4, from ryanbr v68.5.21-68.5.23): split a backup candidate into the (playerType, platform)
     // pair Twitch expects. A candidate may carry a platform suffix, e.g. 'site-PS4': chardido/twizen-adblock
@@ -3593,7 +3629,7 @@ twitch-videoad.js text/javascript
                     localStorage.setItem(lsKeyMuted, JSON.stringify({default:player.core.state.muted}));
                     localStorage.setItem(lsKeyVolume, player.core.state.volume);
                 }
-                if (player?.core?.state?.quality?.group) {
+                if (player?.core?.state?.quality?.group && isFixedQualityPreference(currentQualityLS)) {
                     localStorage.setItem(lsKeyQuality, JSON.stringify({default:player.core.state.quality.group}));
                 }
             } catch {}
@@ -4066,6 +4102,21 @@ twitch-videoad.js text/javascript
     const UpdateCheckUrl = 'https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/version.json';
     const UpdateCheckIntervalMs = 24 * 60 * 60 * 1000;
     const UpdateCheckCacheKey = 'twitchAdSolutions_updateCheckCache';
+    // Fork (68.18.0, from ryanbr 68.5.103 / ryanbr#342, as TTV-AB does): whether the saved video-quality preference
+    // names a fixed quality. Only then is the playing rendition saved before a reload so it survives it; under Auto
+    // Twitch saves {"default":"auto"}, and overwriting that pinned the reloaded player to whatever Auto had picked.
+    function isFixedQualityPreference(raw) {
+        try {
+            if (typeof raw !== 'string' || !raw) {
+                return false;
+            }
+            const parsed = JSON.parse(raw);
+            const group = parsed && typeof parsed === 'object' ? parsed.default : parsed;
+            return typeof group === 'string' && group.trim() !== '' && group.trim().toLowerCase() !== 'auto';
+        } catch {
+            return false;
+        }
+    }
     function updateNoticeFor(latest, ourVersion) {
         if (!latest || !Number.isFinite(latest.internal) || latest.internal <= ourVersion) {
             return null;

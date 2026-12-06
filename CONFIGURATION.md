@@ -41,6 +41,7 @@ Object.keys(localStorage).filter(k => k.startsWith('twitchAdSolutions_')).forEac
 | `twitchAdSolutions_warmBackup` | `false` | Test: keep a 360p backup stream warm in the background (playlist only, every 30 s), so it may already be ad-free when an ad break starts mid-stream. *Fork.* |
 | `twitchAdSolutions_keepBackupSessions` | `true` | Keep a backup stream that currently shows ads instead of requesting a new one on every check (a new one starts with its own ad). *Fork.* |
 | `twitchAdSolutions_staggeredBackupSessions` | `true` | When every backup stream carries ads: keep the 360p and mini-player backups for a whole mid-stream ad, and after 60 s request one fresh backup every 15 s (it may be ad-free) instead of all of them every 60 s. *Fork.* |
+| `twitchAdSolutions_liveMarkerBreakEnd` | `true` | End an ad break as soon as Twitch marks the stream live again instead of waiting 20–30 s for the leftover ad markers. *Fork, from ryanbr.* |
 | `twitchAdSolutions_pictureByPictureBackup` | `true` | When every other backup stream carries ads, also try Twitch's mini-player stream (360p) as the last one. *Fork.* |
 | `twitchAdSolutions_errorRecovery` | `true` | Replace the player (at most twice per 10 minutes) when Twitch shows error #1000–#4000 after a vaft reload or during an ad break. *Fork.* |
 | `twitchAdSolutions_backupSwapFirst` | `true` | Swap to a backup stream on ad detect. `false` strips ad segments from the live stream instead (legacy). |

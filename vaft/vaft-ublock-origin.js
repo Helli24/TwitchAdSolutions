@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 121;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 122;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -129,6 +129,7 @@ twitch-videoad.js text/javascript
         scope.StaggeredBackupSessions = true;// Fork (68.16.0): on a midroll, WholeBreakSessionTypes keep an ad-laden session for the whole break instead of replacing it after BackupSessionMaxAdAgeMs. Opt-out: twitchAdSolutions_staggeredBackupSessions=false
         scope.WholeBreakSessionTypes = ['autoplay', 'picture-by-picture'];
         scope.AndroidBackups = true;// Fork (68.17.0, test; idea and measurement: Purple AdBlock 2.8.1, F-35, arthurbolsoni/Purple-adblock): also request 'site' and 'picture-by-picture' as Twitch's Android app ('site-android' right after autoplay, 'picture-by-picture-android' last). Opt-out: twitchAdSolutions_androidBackups=false
+        scope.LiveMarkerBreakEnd = true;// Fork (68.19.0, from ryanbr 68.5.76): a poll counts as clean once Twitch's live marker follows the last ad and 4 live segments follow the held ad block, so a break ends ~20-30s sooner (its markers stay in the window that long). Opt-out: twitchAdSolutions_liveMarkerBreakEnd=false
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
         scope.UntrackedAdReloadGaveUpAt = 0;// planUntrackedAdReload: last "giving up" log
@@ -213,6 +214,7 @@ twitch-videoad.js text/javascript
             LoggedWholeBreakKeepThisBreak: false,
             LastFreshProbeAt: 0,// Fork (68.18.0): when an ad-laden backup session was last replaced (one per FreshProbeIntervalMs)
             LoggedNoRecoveryReplayThisBreak: false,
+            LiveMarkerCleanPolls: 0,// Fork (68.19.0): consecutive marker-carrying polls counted as clean by LiveMarkerBreakEnd
             LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
             LoggedFastPictureByPictureThisBreak: false,
             LoggedAndroidBackupsThisBreak: false,
@@ -393,6 +395,9 @@ twitch-videoad.js text/javascript
                     ${warmBackupSession.toString()}
                     ${parseBackupCandidate.toString()}
                     ${shouldKeepAdLadenSession.toString()}
+                    ${getLiveResumeMs.toString()}
+                    ${getLiveMarkerAdOver.toString()}
+                    ${getHeldAdSegmentUrls.toString()}
                     ${getStreamUrlForResolution.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
@@ -422,6 +427,7 @@ twitch-videoad.js text/javascript
                     UntrackedReload = ${UntrackedReload};
                     PictureByPictureBackup = ${PictureByPictureBackup};
                     AndroidBackups = ${AndroidBackups};
+                    LiveMarkerBreakEnd = ${LiveMarkerBreakEnd};
                     KeepBackupSessions = ${KeepBackupSessions};
                     WarmBackup = ${WarmBackup};
                     SitePs4Backup = ${SitePs4Backup};
@@ -787,6 +793,73 @@ twitch-videoad.js text/javascript
             return newServerTime ? encodingsM3u8.replace(/(#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE=")[^"]+(")/, `$1${newServerTime}$2`) : encodingsM3u8;
         }
         return newServerTime ? encodingsM3u8.replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
+    }
+    // Fork (68.19.0, LiveMarkerBreakEnd; ported from ryanbr/TwitchAdSolutions 68.5.76, getDeclaredAdWindow's
+    // liveResumeMs and getLiveMarkerAdOver): the playlist's return to live. Twitch marks every content switch
+    // with a twitch-stream-source DATERANGE: STREAM-SOURCE="live" starts at the moment the last ad ends. Returns
+    // the earliest such start strictly after the last stitched ad's START-DATE (a later ad supersedes an earlier
+    // return), or 0. Worker-serialized.
+    function getLiveResumeMs(textStr) {
+        if (typeof textStr !== 'string') {
+            return 0;
+        }
+        let lastAdStartMs = 0;
+        const liveStarts = [];
+        for (const line of textStr.split('\n')) {
+            if (!line.startsWith('#EXT-X-DATERANGE')) {
+                continue;
+            }
+            const sm = line.match(/START-DATE="([^"]+)"/);
+            const startMs = sm ? Date.parse(sm[1]) : NaN;
+            if (!Number.isFinite(startMs)) {
+                continue;
+            }
+            if (line.indexOf('CLASS="twitch-stream-source"') !== -1) {
+                if (line.indexOf('STREAM-SOURCE="live"') !== -1) {
+                    liveStarts.push(startMs);
+                }
+            } else if (line.indexOf('CLASS="twitch-stitched-ad"') !== -1 && /[,:]DURATION=[0-9.]+/.test(line)) {
+                lastAdStartMs = Math.max(lastAdStartMs, startMs);
+            }
+        }
+        let liveResumeMs = 0;
+        for (const ls of liveStarts) {
+            if (lastAdStartMs > 0 && ls > lastAdStartMs && (liveResumeMs === 0 || ls < liveResumeMs)) {
+                liveResumeMs = ls;
+            }
+        }
+        return liveResumeMs;
+    }
+    // Whether the playlist itself proves its stitched ads are over: marked live after the last ad, with at
+    // least minTrailingLive live segments behind the held ad block, so a player handed it starts in live
+    // content. Twitch keeps the held block's markers in the window for ~15 polls (20-30s) after that.
+    function getLiveMarkerAdOver(textStr, minTrailingLive) {
+        const liveResumeMs = getLiveResumeMs(textStr);
+        let trailingLive = 0;
+        if (liveResumeMs > 0) {
+            const lines = textStr.split('\n');
+            for (let i = lines.length - 1; i >= 0; i--) {
+                if (!lines[i].startsWith('#EXTINF')) {
+                    continue;
+                }
+                if (!lines[i].includes(',live')) {
+                    break;
+                }
+                trailingLive++;
+            }
+        }
+        return { over: liveResumeMs > 0 && trailingLive >= minTrailingLive, trailingLive: trailingLive };
+    }
+    // URLs of every segment not titled live (the held ad block), so the fetch hook answers them with a blank segment
+    function getHeldAdSegmentUrls(textStr) {
+        const lines = textStr.split('\n');
+        const urls = [];
+        for (let i = 0; i < lines.length - 1; i++) {
+            if (lines[i].startsWith('#EXTINF') && !lines[i].includes(',live')) {
+                urls.push(lines[i + 1].trim());
+            }
+        }
+        return urls;
     }
     function hasAdTags(textStr) {
         return AdSignifiers.some((s) => s && textStr.includes(s));
@@ -1449,12 +1522,35 @@ twitch-videoad.js text/javascript
                 }
             }
         }
-        const haveAdTags = hasAdTags(textStr) || SimulatedAdsDepth > 0;
+        const rawAdTags = hasAdTags(textStr) || SimulatedAdsDepth > 0;
+        let haveAdTags = rawAdTags;
+        // Fork (68.19.0, LiveMarkerBreakEnd, from ryanbr 68.5.76): once Twitch marks the playlist live again after
+        // the last ad and 4 live segments follow the held ad block, the markers left are leftovers: the poll
+        // counts as clean, so the usual 3-clean-poll rule ends the break ~20-30s sooner (field logs: picture
+        // frozen or black until the leftover markers aged out). The same test keeps the leftovers from opening a
+        // second break; a new ad supersedes the live marker (getLiveResumeMs) and is detected as usual.
+        if (rawAdTags && LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {
+            const adOver = getLiveMarkerAdOver(textStr, 4);
+            if (adOver.over) {
+                haveAdTags = false;
+                const heldAt = Date.now();
+                for (const heldUrl of getHeldAdSegmentUrls(textStr)) {
+                    AdSegmentCache.set(heldUrl, heldAt);
+                }
+                streamInfo.LiveMarkerCleanPolls++;
+                if (streamInfo.LiveMarkerCleanPolls === 1) {
+                    console.log('[AD DEBUG] Playlist marked live after the last ad, ' + adOver.trailingLive + ' live segments behind the held ad block — counting its leftover ad markers as clean (LiveMarkerBreakEnd)');
+                }
+            }
+        }
+        if (haveAdTags === rawAdTags) {
+            streamInfo.LiveMarkerCleanPolls = 0;// a real ad poll, or the leftover markers are gone
+        }
         // Missed-ad diagnostic: Twitch titles live segments "live" (#EXTINF:2.000,live) and ad segments
         // after the ad source ("Amazon|<id>", "DCM|<id>"). A playlist with non-live titles that hasAdTags()
         // did not flag is an ad vaft cannot see. Log the titles, DATERANGE classes and discontinuities so the
         // missing marker can be identified. Rate-limited to once per 30s per stream; logging only.
-        if (!haveAdTags && textStr.indexOf('#EXTINF') !== -1 && Date.now() - (streamInfo.LastUnmatchedAdDiagAt || 0) > 30000) {
+        if (!rawAdTags && textStr.indexOf('#EXTINF') !== -1 && Date.now() - (streamInfo.LastUnmatchedAdDiagAt || 0) > 30000) {
             const titles = new Set();
             let tm;
             const titleRe = /#EXTINF:[\d.]+,([^\n]*)/g;
@@ -1481,7 +1577,7 @@ twitch-videoad.js text/javascript
         // RecoverySegments array — typically gives the player 4-6 live segments of
         // content to chew on vs the 1-2 cached individual segments.
         // Mirrors TTV-AB src/modules/processor.ts:733-736.
-        if (!haveAdTags && !streamInfo.IsShowingAd && textStr.indexOf('#EXTINF') !== -1) {
+        if (!rawAdTags && !streamInfo.IsShowingAd && textStr.indexOf('#EXTINF') !== -1) {
             streamInfo.LastCleanNativeM3U8 = textStr;
             streamInfo.LastCleanNativePlaylistAt = Date.now();
             if (WarmBackup) {
@@ -4048,6 +4144,10 @@ twitch-videoad.js text/javascript
         if (localStorage.getItem('twitchAdSolutions_keepBackupSessions') === 'false') {
             KeepBackupSessions = false;
             console.log('[AD DEBUG] KeepBackupSessions disabled via localStorage — an ad-laden backup gets a new access token on every poll');
+        }
+        if (localStorage.getItem('twitchAdSolutions_liveMarkerBreakEnd') === 'false') {
+            LiveMarkerBreakEnd = false;
+            console.log('[AD DEBUG] LiveMarkerBreakEnd disabled via localStorage — a break ends when its leftover ad markers are gone (~20-30s after the ad)');
         }
         if (localStorage.getItem('twitchAdSolutions_androidBackups') === 'false') {
             AndroidBackups = false;

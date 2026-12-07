@@ -1,3 +1,11 @@
+## v68.19.1 (2026-12-07)
+
+### Fixed
+- **A paused video no longer starts playing on a tab switch** (#51) — ported from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) 68.5.25–68.5.27 (ryanbr/TwitchAdSolutions#245). vaft resumes a video that Twitch paused during an ad while the tab was hidden. It read `document.hidden`, which FrankerFaceZ Enhancing overrides and reports as "visible" for a few seconds after the tab is left, and its "was the video playing?" flag started out as `true`, so a VOD or stream paused on purpose started playing again on a tab switch. Now `isDocumentHidden()` reads the real visibility from `Document.prototype` (used everywhere vaft checks visibility: tab-focus resume, buffer monitor, background throttling, missed-worker check), a resume needs vaft to have seen the tab go hidden while the video was playing, and the player's own video element is used instead of the first `<video>` on the page. vaft only
+
+### Tests
+- 919 checks: the real visibility past a faked `document.hidden`, a paused video staying paused across a faked tab switch (#51), no resume without a hidden event first, and Twitch's ad pause on a hidden tab still resumed, with and without the faked visibility. Each change was checked by reverting it; the two guards against an unseen hidden event (`sawHidden` and the `false` default) back each other up, so they were reverted together.
+
 ## v68.19.0 (2026-12-06)
 
 ### Changed

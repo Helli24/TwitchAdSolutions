@@ -372,7 +372,7 @@ async function mainTests(format) {
         };
         const ctx = format.loadMain(
             ['hookedTwitchWorkers', 'unhookedWorkerState', 'MaxUnhookedWorkerReloads', 'UnhookedPageReloadKey',
-                'UnhookedPageReloadMinIntervalMs', 'tryUnhookedPageReload', 'checkUnhookedPlayerWorker'],
+                'UnhookedPageReloadMinIntervalMs', 'tryUnhookedPageReload', 'isDocumentHidden', 'checkUnhookedPlayerWorker'],
             {
                 playerBufferState: { userPauseIntent: false },
                 doTwitchPlayerTask: (...args) => calls.playerTask.push(args),
@@ -596,7 +596,7 @@ async function mainTests(format) {
         const listeners = {};
         const counts = { ticks: 0 };
         const doc = { hidden: false, pictureInPictureElement: null, addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); } };
-        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
+        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'isDocumentHidden', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
             setTimeout: (fn, ms) => { const id = clock.nextId++; clock.timers.set(id, { at: clock.now + ms, fn }); return id; },
             clearTimeout: (id) => clock.timers.delete(id),
             document: doc,
@@ -668,7 +668,7 @@ async function mainTests(format) {
         const video = { ended: false, readyState: 1, paused: true, networkState: 2, addEventListener() {}, __tasIntentHooked: true };
         const player = { getHTMLVideoElement: () => video, isPaused: () => true, core: { state: {} } };
         const state = { props: { content: { type: 'live' } } };
-        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
+        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'isDocumentHidden', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
             setTimeout: () => 1, clearTimeout() {},
             document: { hidden: false, pictureInPictureElement: null, addEventListener() {} },
             getPlayerAndState: () => ({ player, state }),
@@ -692,6 +692,73 @@ async function mainTests(format) {
     const adLadenText = bannerCtx.adblockBannerText({ hasAds: true, isMidroll: false, activeBackupPlayerType: 'embed', allBackupsAdLaden: true });
     assert(adLadenText.startsWith('Blocking ads — Twitch has ads on every stream right now'), 'every backup type ad-laden: the banner explains the black picture');
     assert(!adLadenText.includes('(embed)'), 'every backup type ad-laden: no backup type name');
+
+    section('tab-focus resume with a faked visibility (68.19.1, from ryanbr#245, field report #51)');
+    // FrankerFaceZ Enhancing defines document.hidden on the document itself and reports "visible" for a few
+    // seconds after the tab is left, then sends its own visibilitychange
+    const makeVisibility = () => {
+        const state = { realHidden: false, fakeHidden: null };
+        function Document() {}
+        Object.defineProperty(Document.prototype, 'hidden', { get() { return state.realHidden; }, configurable: true });
+        const listeners = {};
+        const doc = Object.create(Document.prototype);
+        Object.defineProperty(doc, 'hidden', { get() { return state.fakeHidden === null ? state.realHidden : state.fakeHidden; }, configurable: true });
+        doc.addEventListener = (type, fn) => { listeners[type] = fn; };
+        doc.getElementById = () => null;
+        const plays = [];
+        const video = { paused: false, ended: false, play() { plays.push(1); this.paused = false; return Promise.resolve(); } };
+        const store = {};
+        const ctx = format.loadMain(['isDocumentHidden', 'onContentLoaded'], {
+            Document, document: doc,
+            getPlayerVideoElement: () => video,
+            playerBufferState: { hasStreamStarted: false, userPauseIntent: false },
+            localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; } },
+            maskAsNative: (fn) => fn,
+            localStorageHookFailed: false
+        });
+        ctx.onContentLoaded();
+        const fire = () => listeners.visibilitychange();
+        return { ctx, state, video, plays, fire };
+    };
+    let vis = makeVisibility();
+    vis.state.realHidden = true;
+    vis.state.fakeHidden = false;
+    assertEq(vis.ctx.isDocumentHidden(), true, 'the real visibility is read past the faked document.hidden');
+    // #51: paused on purpose, tab left with FFZ faking "visible", then back
+    vis = makeVisibility();
+    vis.video.paused = true;
+    vis.state.realHidden = true;
+    vis.state.fakeHidden = false;
+    vis.fire();
+    vis.state.fakeHidden = null;
+    vis.state.realHidden = false;
+    vis.fire();
+    assertEq(vis.plays.length, 0, '#51: a video paused on purpose stays paused across the tab switch');
+    // a visible event without a hidden one before it never resumes (the old default was "was playing")
+    vis = makeVisibility();
+    vis.video.paused = true;
+    vis.fire();
+    assertEq(vis.plays.length, 0, 'no resume without having seen the tab go hidden');
+    // the case the handler exists for: playing, tab hidden, Twitch pauses for an ad, tab back
+    vis = makeVisibility();
+    vis.state.realHidden = true;
+    vis.fire();
+    vis.video.paused = true;
+    vis.ctx.playerBufferState.userPauseIntent = true;// Twitch's ad pause looks like a user pause
+    vis.state.realHidden = false;
+    vis.fire();
+    assertEq(vis.plays.length, 1, "a video Twitch paused while the tab was hidden is resumed on return");
+    assertEq(vis.ctx.playerBufferState.userPauseIntent, false, 'and the pause intent it set is cleared');
+    // the same with FFZ faking "visible" when the tab is left: the real visibility still records the hidden tab
+    vis = makeVisibility();
+    vis.state.realHidden = true;
+    vis.state.fakeHidden = false;
+    vis.fire();
+    vis.video.paused = true;
+    vis.state.fakeHidden = null;
+    vis.state.realHidden = false;
+    vis.fire();
+    assertEq(vis.plays.length, 1, 'with a faked visibility, a video Twitch paused while hidden is still resumed');
 
     section('Auto quality across reloads (68.18.0, from ryanbr#342)');
     const q = format.loadMain(['isFixedQualityPreference'], {});

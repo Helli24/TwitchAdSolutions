@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 122;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 123;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -3031,7 +3031,7 @@ twitch-videoad.js text/javascript
             }
             if (!worker || typeof worker.postMessage !== 'function' || hookedTwitchWorkers.has(worker) ||
                 !video || !video.isConnected || video.readyState < 1 || video.paused || video.ended ||
-                document.hidden || document.pictureInPictureElement || playerBufferState.userPauseIntent) {
+                isDocumentHidden() || document.pictureInPictureElement || playerBufferState.userPauseIntent) {
                 unhookedWorkerState.worker = null;
                 unhookedWorkerState.firstSeenAt = 0;
                 return;
@@ -3080,7 +3080,7 @@ twitch-videoad.js text/javascript
         if (typeof document === 'undefined' || hookMonitorVisibility.done) return;
         hookMonitorVisibility.done = true;
         document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) {
+            if (!isDocumentHidden()) {
                 scheduleMonitorTick(100);
             }
         });
@@ -3398,7 +3398,7 @@ twitch-videoad.js text/javascript
         // already slowed by browser timer clamping; the 3x backoff compounds the "stuck loading until refocus"
         // stall some users hit when a break starts on a backgrounded tab (issue #129). Workaround, not a full fix:
         // background media deprioritization is browser-level. Negligible cost — only polls faster while hidden + in-break.
-        const shouldThrottle = typeof document !== 'undefined' && document.hidden && !document.pictureInPictureElement && !playerBufferState.inAdBreak;
+        const shouldThrottle = typeof document !== 'undefined' && isDocumentHidden() && !document.pictureInPictureElement && !playerBufferState.inAdBreak;
         const nextDelay = shouldThrottle ? PlayerBufferingDelay * 3 : PlayerBufferingDelay;
         scheduleMonitorTick(nextDelay);
     }
@@ -4011,6 +4011,39 @@ twitch-videoad.js text/javascript
             return realFetch.apply(this, arguments);
         }, 'fetch');
     }
+    // Fork (68.19.1, ported from ryanbr 68.5.24-68.5.27, ryanbr/TwitchAdSolutions#245): the page's real visibility.
+    // FrankerFaceZ Enhancing overrides document.hidden on the document itself (Object.defineProperty) and reports
+    // "visible" for a few seconds after the tab is left, then sends its own visibilitychange; reading the getter
+    // from Document.prototype bypasses that. Falls back to document.hidden. Main thread; never throws.
+    function isDocumentHidden() {
+        if (isDocumentHidden.read === undefined) {
+            isDocumentHidden.read = null;
+            try {
+                const proto = typeof Document !== 'undefined' && Document.prototype;
+                const desc = proto && Object.getOwnPropertyDescriptor(proto, 'hidden');
+                const wdesc = proto && Object.getOwnPropertyDescriptor(proto, 'webkitHidden');
+                const g = (desc && desc.get) || (document.__lookupGetter__ && document.__lookupGetter__('hidden'));
+                const wg = (wdesc && wdesc.get) || (document.__lookupGetter__ && document.__lookupGetter__('webkitHidden'));
+                if (g || wg) {
+                    isDocumentHidden.read = function() {
+                        if (g && g.call(document) === true) {
+                            return true;
+                        }
+                        if (wg && wg.call(document) === true) {
+                            return true;
+                        }
+                        return false;
+                    };
+                }
+            } catch {}
+        }
+        if (isDocumentHidden.read) {
+            try {
+                return isDocumentHidden.read();
+            } catch {}
+        }
+        return typeof document !== 'undefined' && !!document.hidden;
+    }
     // Set up visibility overrides and localStorage hooks to preserve player state across reloads
     function onContentLoaded() {
         if (document.getElementById('seventv-extension')) {
@@ -4022,19 +4055,29 @@ twitch-videoad.js text/javascript
         // visibility (e.g. BetterTTV "Mute Invisible Player"). Resume-on-focus alone is
         // enough to keep playback alive across hidden→visible transitions during ads.
         // Sync'd with TTV-AB v6.5.0.
-        let wasVideoPlaying = true;
+        // Fork (68.19.1, from ryanbr 68.5.24-68.5.27, ryanbr/TwitchAdSolutions#245; field report #51: a VOD paused
+        // on purpose started playing on a tab switch with FrankerFaceZ Enhancing). A resume needs evidence: vaft
+        // must have SEEN the tab go hidden (real visibility, isDocumentHidden) while the video was playing. The old
+        // `true` default resumed a paused video it had never seen playing whenever the hidden event was missed or
+        // faked. userPauseIntent is not consulted: Twitch's own ad pause sets it too, and that pause is the one this
+        // handler exists to undo, so it is cleared instead. getPlayerVideoElement(), not the first <video> on the
+        // page, which can be a side or chat ad element.
+        let sawHidden = false;
+        let wasVideoPlaying = false;
         const visibilityChange = () => {
-            const videos = document.getElementsByTagName('video');
-            if (videos.length === 0) return;
-            if (document.hidden) {
-                wasVideoPlaying = !videos[0].paused && !videos[0].ended;
+            const video = getPlayerVideoElement();
+            if (!video) return;
+            if (isDocumentHidden()) {
+                sawHidden = true;
+                wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }
             if (!playerBufferState.hasStreamStarted) {
                 playerBufferState.hasStreamStarted = true;
             }
-            if (wasVideoPlaying && !videos[0].ended && videos[0].paused) {
-                videos[0].play()?.catch?.(() => {});
+            if (sawHidden && wasVideoPlaying && !video.ended && video.paused) {
+                playerBufferState.userPauseIntent = false;
+                video.play()?.catch?.(() => {});
             }
         };
         document.addEventListener('visibilitychange', visibilityChange);

@@ -24,7 +24,7 @@ uBlock files have `twitch-videoad.js text/javascript` as line 1 (not valid JS �
 
 ## Versions
 
-Bump `@version` (userscript header), `ourTwitchAdSolutionsVersion` and `vaft/version.json` together for functional changes (a test checks they match). Current: vaft 68.19.0/122, twitch-brave-fix 1.3.1/5.
+Bump `@version` (userscript header), `ourTwitchAdSolutionsVersion` and `vaft/version.json` together for functional changes (a test checks they match). Current: vaft 68.19.1/123, twitch-brave-fix 1.3.1/5.
 
 ## localStorage Config
 
@@ -84,6 +84,7 @@ All read at init, injected into worker blob:
 - **All backups ad-laden** — when no probed type is clean, the post-loop last resort keeps the active backup type (`activeResortM3u8`) or takes the last other ad-laden type, never picture-by-picture; an ad-laden commit is never pinned and logs `Ad-laden backup committed`. `streamInfo.AllBackupsAdLaden` (cleared by a clean commit and at break end) skips the worker's early reload and, via `allBackupsAdLaden` on `UpdateAdBlockBanner` → `playerBufferState.allBackupsAdLaden`, the main thread's loading-circle reload; `adblockBannerText()` then shows `Twitch has ads on every stream right now` instead of the backup type. In the post-reload minimal-requests window an unchecked ad-laden playlist is only committed when no backup is active yet. A clean active backup (`ActiveBackupWasClean`) is moved to the front of `playerTypesToTry` (after all other reorders) so it is kept while clean.
 - **Recovery segments** — `stripAdSegments` caches the last 6 live segments (`RecoverySegments`, `RecoveryStartSeq`, fill time `RecoverySegmentsAt`) and appends them when a poll is all-stripped. The cache is emptied at break end, and a cache older than `RecoverySegmentsMaxAgeMs` (30s) is dropped instead of replayed: field log v110 replayed segments from a break 4.7 h earlier → HTTP 403 → Error #2000. While `AllBackupsAdLaden` the cache is dropped instead of replayed (68.18.0: the same seconds looped with sound; logged once per break, `LoggedNoRecoveryReplayThisBreak`).
 - **Quality across reloads** — `doTwitchPlayerTask` saves the playing rendition as `video-quality` before a reload only when `isFixedQualityPreference()` says the saved preference is a fixed quality (68.18.0, from ryanbr#342); under Auto it stays Auto.
+- **Visibility** — every visibility check calls `isDocumentHidden()` (main thread only, never from worker-serialized code), which reads the `hidden` getter from `Document.prototype`: FrankerFaceZ Enhancing overrides `document.hidden` on the document (68.19.1, from ryanbr 68.5.25–68.5.27, #51 / ryanbr#245). The tab-focus resume in `onContentLoaded` needs `sawHidden` (a real hidden event while playing), uses `getPlayerVideoElement()`, and clears `userPauseIntent` (Twitch's ad pause sets it).
 - **Stale player ref** — `playerForMonitoringBuffering = null` on reload to force re-acquisition.
 - **StreamInfo factory** — `createStreamInfo()` declares all fields up-front (67 fields). Serialized into worker blob.
 

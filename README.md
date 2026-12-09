@@ -54,7 +54,7 @@ Every version is described in the [CHANGELOG](CHANGELOG.md) and published as a [
 
 | Script | Userscript | uBlock Origin | Notes |
 |---|---|---|---|
-| **vaft** | [install](https://github.com/Helli24/TwitchAdSolutions/releases/latest/download/vaft.user.js) | [resource](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [permalink](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/d7ce723b29704fa9e94b57f1b23a6e0f91e657c3/vaft/vaft-ublock-origin.js) | Recommended. Swaps to an ad-free backup stream during ad breaks; the fork changes above apply to vaft only. |
+| **vaft** | [install](https://github.com/Helli24/TwitchAdSolutions/releases/latest/download/vaft.user.js) | [resource](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [permalink](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/3356feb2f85292a1f6e690cef5bc130075fda087/vaft/vaft-ublock-origin.js) | Recommended. Swaps to an ad-free backup stream during ad breaks; the fork changes above apply to vaft only. |
 | twitch-brave-fix | [install](https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/twitch-brave-fix.user.js) | [resource](https://raw.githubusercontent.com/Helli24/TwitchAdSolutions/master/vaft/twitch-brave-fix-ublock-origin.js) | Companion for Brave only, if Twitch rejects requests because of Brave's fingerprint protection. |
 
 The older `video-swap-new` and `strip` scripts are no longer shipped here (since December 2026); they are still available from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions).

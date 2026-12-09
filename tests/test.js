@@ -58,7 +58,7 @@ function workerTests(format) {
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
         'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
+        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
 
@@ -445,7 +445,8 @@ async function mainTests(format) {
     section('isRecoveryReloadKind');
     const kinds = format.loadMain(['isRecoveryReloadKind'], {});
     assert(kinds.isRecoveryReloadKind('worker-recovery') && kinds.isRecoveryReloadKind('untracked-ads') && kinds.isRecoveryReloadKind('error-recovery'), 'worker-recovery, untracked-ads and error-recovery replace the player unconditionally');
-    assert(!kinds.isRecoveryReloadKind('early') && !kinds.isRecoveryReloadKind('post-ad') && !kinds.isRecoveryReloadKind('codec-swap') && !kinds.isRecoveryReloadKind(undefined), 'early, post-ad, codec-swap and plain reloads keep the healthy-player check');
+    assert(kinds.isRecoveryReloadKind('codec-swap'), '68.19.2: codec-swap replaces the player unconditionally too (the soft one ended in Error #4000)');
+    assert(!kinds.isRecoveryReloadKind('early') && !kinds.isRecoveryReloadKind('post-ad') && !kinds.isRecoveryReloadKind(undefined), 'early, post-ad and plain reloads keep the healthy-player check');
 
     // Fork: player error recovery (68.12.0). Field log: soft codec-swap reload at 12:15:51.017, player error
     // 6 ms later, Twitch shows "(Error #4000)", the 'early' reload 390 ms later is dropped (player paused).
@@ -558,8 +559,9 @@ async function mainTests(format) {
     assertEq(rl.ctx.playerBufferState.lastReloadDesc, 'hard, error-recovery', 'the reload is remembered for the error diagnostic');
     rl = makeReloadCtx(false);
     rl.ctx.doTwitchPlayerTask(false, true, 'codec-swap');
-    assertDeepEq(rl.srcCalls, [{ isNewMediaPlayerInstance: false, refreshAccessToken: false }], 'codec-swap stays a soft reload without token refresh (upstream behaviour)');
-    assert(rl.logs.join('|').includes('Reloading Twitch player (soft) — codec-swap'), 'and is named in the log');
+    assertDeepEq(rl.srcCalls, [{ isNewMediaPlayerInstance: true, refreshAccessToken: true }], '68.19.2: codec-swap is a hard reload with a new token (field logs v108/v123: the soft one ended in Error #4000)');
+    assert(rl.logs.join('|').includes('Reloading Twitch player (hard) — codec-swap'), 'and is named in the log');
+    assert(!rl.logs.join('|').includes('Skipping reload'), 'a codec swap is never skipped as "player healthy"');
     rl = makeReloadCtx(false);
     rl.ctx.doTwitchPlayerTask(false, true);
     assert(rl.logs.join('|').endsWith('Reloading Twitch player (soft)'), 'a reload without a kind logs as before');
@@ -992,7 +994,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -1469,6 +1471,34 @@ async function backupTests(format) {
     assert(!requested.some((t) => t.endsWith('-android')), 'opt-out: no Android type is requested');
     await breakEnd(info, 9310);
     W.AndroidBackups = false;
+
+    section('codec swap on HEVC streams (68.19.2)');
+    // Field log (v123, rumathra 1440p HEVC): the codec-swap reload and an early reload were requested together; the
+    // early reload was dropped ("player is paused") and the soft codec swap ended in Error #4000
+    assertEq(W.CodecSwapSettleMs, 3000, 'no early reload for 3s after the codec swap');
+    const swapNow = Date.now();
+    const swapInfo = W.createStreamInfo('chan', '', '');
+    assertEq(W.isCodecSwapSettling(swapInfo, swapNow), false, 'no codec swap: not settling');
+    swapInfo.CodecSwapAt = swapNow - 1000;
+    logs.length = 0;
+    assertEq(W.isCodecSwapSettling(swapInfo, swapNow), true, '1s after the codec swap: settling');
+    assertEq(W.isCodecSwapSettling(swapInfo, swapNow), true, 'still settling on the next check');
+    assertEq(logs.filter((l) => l.includes('Early reload skipped — the player is being reloaded onto the AVC variant list')).length, 1, 'logged once per break');
+    swapInfo.CodecSwapAt = swapNow - 3500;
+    assertEq(W.isCodecSwapSettling(swapInfo, swapNow), false, '3.5s after the codec swap: a freeze counts again');
+    // the real processM3U8: an HEVC variant at ad detect posts the codec swap and stamps it
+    info = newTrackedStream();
+    const savedCodecs = resolution.Codecs;
+    resolution.Codecs = 'hvc1.2.4.L153.B0';
+    info.ModifiedM3U8 = '#EXTM3U';
+    adTypes = new Set();
+    messages.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9500), realFetch);
+    resolution.Codecs = savedCodecs;
+    assertDeepEq(messages.filter((m) => m.key === 'ReloadPlayer').map((m) => m.kind), ['codec-swap'], 'an HEVC variant at ad detect posts one codec-swap reload and no early reload');
+    assert(info.CodecSwapAt > 0 && Date.now() - info.CodecSwapAt < 1000, 'the codec swap is stamped');
+    await breakEnd(info, 9510);
+    assertEq(info.LoggedEarlyReloadAfterCodecSwapThisBreak, false, 'break end re-arms the log');
 
     section('break ends on the live marker (68.19.0, from ryanbr 68.5.76)');
     // After the last ad Twitch adds a twitch-stream-source DATERANGE with STREAM-SOURCE="live" but keeps the ad

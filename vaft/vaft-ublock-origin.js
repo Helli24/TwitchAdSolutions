@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 123;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 124;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -130,6 +130,7 @@ twitch-videoad.js text/javascript
         scope.WholeBreakSessionTypes = ['autoplay', 'picture-by-picture'];
         scope.AndroidBackups = true;// Fork (68.17.0, test; idea and measurement: Purple AdBlock 2.8.1, F-35, arthurbolsoni/Purple-adblock): also request 'site' and 'picture-by-picture' as Twitch's Android app ('site-android' right after autoplay, 'picture-by-picture-android' last). Opt-out: twitchAdSolutions_androidBackups=false
         scope.LiveMarkerBreakEnd = true;// Fork (68.19.0, from ryanbr 68.5.76): a poll counts as clean once Twitch's live marker follows the last ad and 4 live segments follow the held ad block, so a break ends ~20-30s sooner (its markers stay in the window that long). Opt-out: twitchAdSolutions_liveMarkerBreakEnd=false
+        scope.CodecSwapSettleMs = 3000;// Fork (68.19.2): no early reload for this long after the codec-swap reload
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
         scope.UntrackedAdReloadGaveUpAt = 0;// planUntrackedAdReload: last "giving up" log
@@ -214,6 +215,8 @@ twitch-videoad.js text/javascript
             LoggedWholeBreakKeepThisBreak: false,
             LastFreshProbeAt: 0,// Fork (68.18.0): when an ad-laden backup session was last replaced (one per FreshProbeIntervalMs)
             LoggedNoRecoveryReplayThisBreak: false,
+            CodecSwapAt: 0,// Fork (68.19.2): when the HEVC/AV1 -> AVC codec-swap reload was requested; the early reload stays off for CodecSwapSettleMs after it
+            LoggedEarlyReloadAfterCodecSwapThisBreak: false,
             LiveMarkerCleanPolls: 0,// Fork (68.19.0): consecutive marker-carrying polls counted as clean by LiveMarkerBreakEnd
             LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
             LoggedFastPictureByPictureThisBreak: false,
@@ -395,6 +398,7 @@ twitch-videoad.js text/javascript
                     ${warmBackupSession.toString()}
                     ${parseBackupCandidate.toString()}
                     ${shouldKeepAdLadenSession.toString()}
+                    ${isCodecSwapSettling.toString()}
                     ${getLiveResumeMs.toString()}
                     ${getLiveMarkerAdOver.toString()}
                     ${getHeldAdSegmentUrls.toString()}
@@ -793,6 +797,18 @@ twitch-videoad.js text/javascript
             return newServerTime ? encodingsM3u8.replace(/(#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE=")[^"]+(")/, `$1${newServerTime}$2`) : encodingsM3u8;
         }
         return newServerTime ? encodingsM3u8.replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
+    }
+    // Fork (68.19.2): whether the codec-swap reload was requested less than CodecSwapSettleMs ago (logged once per
+    // break). Worker-serialized.
+    function isCodecSwapSettling(streamInfo, now) {
+        if (!streamInfo.CodecSwapAt || now - streamInfo.CodecSwapAt >= CodecSwapSettleMs) {
+            return false;
+        }
+        if (!streamInfo.LoggedEarlyReloadAfterCodecSwapThisBreak) {
+            streamInfo.LoggedEarlyReloadAfterCodecSwapThisBreak = true;
+            console.log('[AD DEBUG] Early reload skipped — the player is being reloaded onto the AVC variant list (codec swap ' + ((now - streamInfo.CodecSwapAt) / 1000).toFixed(1) + 's ago); this all-stripped poll is that reload settling, not a freeze');
+        }
+        return true;
     }
     // Fork (68.19.0, LiveMarkerBreakEnd; ported from ryanbr/TwitchAdSolutions 68.5.76, getDeclaredAdWindow's
     // liveResumeMs and getLiveMarkerAdOver): the playlist's return to live. Twitch marks every content switch
@@ -1664,8 +1680,9 @@ twitch-videoad.js text/javascript
             if (((isEnhanced && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) && streamInfo.ModifiedM3U8 && !streamInfo.IsUsingModifiedM3U8 && !recentlyReloaded) {
                 streamInfo.IsUsingModifiedM3U8 = true;
                 streamInfo.LastPlayerReload = Date.now();
-                // Fork diagnostic: this reload had no log line of its own. 'codec-swap' is routed like a
-                // reload without a kind (soft); the kind only names it in the main-thread log.
+                streamInfo.CodecSwapAt = Date.now();
+                // Fork: 'codec-swap' is a hard reload since 68.19.2 (isRecoveryReloadKind): the soft one failed on
+                // HEVC streams with Error #4000 (field logs v108 and v123).
                 console.log('[AD DEBUG] Current variant uses an enhanced codec (' + currentCodecFamily + ', ' + (currentResolution.Resolution || 'unknown resolution') + ') — reloading the player onto the AVC variant list');
                 postMessage({
                     key: 'ReloadPlayer',
@@ -2280,7 +2297,14 @@ twitch-videoad.js text/javascript
             const maxEarlyReloads = recoveryThin ? Math.max(2, streamInfo.PodLength || 1) : Math.max(1, streamInfo.PodLength || 1);
             const effectiveThreshold = recoveryThin ? 1 : EarlyReloadPollThreshold;
             // Fork: a reload cannot help while every backup type carries ads (each new session starts with a preroll)
-            const earlyReloadDue = EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < maxEarlyReloads;
+            let earlyReloadDue = EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < maxEarlyReloads;
+            // Fork (68.19.2, as ryanbr 68.5.97): right after the codec-swap reload the playlist the player is leaving is
+            // all-stripped by design; that is the reload settling, not a freeze (field log v123: the extra early reload
+            // was dropped as "player is paused" and the soft codec swap ended in Error #4000)
+            const codecSwapSettling = earlyReloadDue && isCodecSwapSettling(streamInfo, Date.now());
+            if (earlyReloadDue && !streamInfo.AllBackupsAdLaden && codecSwapSettling) {
+                earlyReloadDue = false;
+            }
             if (earlyReloadDue && streamInfo.AllBackupsAdLaden && !streamInfo.LoggedEarlyReloadSkipThisBreak) {
                 streamInfo.LoggedEarlyReloadSkipThisBreak = true;
                 console.log('[AD DEBUG] Early reload skipped — every backup type carries ads, a reload would only start another preroll; waiting for a clean backup or the end of the break');
@@ -2376,6 +2400,7 @@ twitch-videoad.js text/javascript
                 streamInfo.LoggedSitePs4ThisBreak = false;
                 streamInfo.LoggedWholeBreakKeepThisBreak = false;
                 streamInfo.LoggedFastPictureByPictureThisBreak = false;
+                streamInfo.LoggedEarlyReloadAfterCodecSwapThisBreak = false;
                 streamInfo.LoggedAndroidBackupsThisBreak = false;
                 streamInfo.BackupSessionReplacedAt = Object.create(null);
                 // Fork (68.18.0): ad-laden backup sessions belong to this break; the next break starts with new ones
@@ -3610,8 +3635,11 @@ twitch-videoad.js text/javascript
     // without asking whether it is healthy: 'worker-recovery' (its worker is not hooked), 'untracked-ads'
     // (it plays a playlist vaft does not filter; the new instance requests the master playlist again, which
     // registers the stream) and 'error-recovery' (it shows Twitch's error overlay after a vaft reload).
+    // Fork (68.19.2): 'codec-swap' is one too. The soft codec-swap reload failed on HEVC streams with Error #4000
+    // (field logs v108, v123); a hard one rebuilt the player cleanly (v123, the same channel 18 minutes earlier). It
+    // must also never be skipped as "player healthy": an HEVC player left on the HEVC list would get AVC segments.
     function isRecoveryReloadKind(reloadKind) {
-        return reloadKind === 'worker-recovery' || reloadKind === 'untracked-ads' || reloadKind === 'error-recovery';
+        return reloadKind === 'worker-recovery' || reloadKind === 'untracked-ads' || reloadKind === 'error-recovery' || reloadKind === 'codec-swap';
     }
     // Pause/play or fully reload the Twitch player, preserving quality/volume settings
     function doTwitchPlayerTask(isPausePlay, isReload, reloadKind) {

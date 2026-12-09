@@ -1,3 +1,12 @@
+## v68.19.2 (2026-12-09)
+
+### Fixed
+- **No more Error #4000 at ad breaks on 1440p/4K (HEVC/AV1) streams** — field log (v123, a 1440p HEVC channel): at ad detect vaft reloads the player onto the AVC variant list, because every backup stream is AVC. That reload was a soft one, and it ended in Error #4000 (`No playable format`) — the same as in field log v108 — until the error recovery replaced the player 2.5 s later. On the same channel 18 minutes earlier, a hard reload requested in the same moment replaced the soft one and the player came back cleanly. The codec-swap reload is now a hard reload with a new token, and it is never skipped as "player healthy" (an HEVC player left on the HEVC list would get AVC backup segments). vaft only
+- **No extra reload right after the codec swap** — the playlist the player is leaving is stripped completely on that poll, which looked like a frozen picture and requested an early reload at the same moment (in the field log it was dropped as `player is paused`). For 3 s after the codec swap (`CodecSwapSettleMs`) the early reload stays off and logs `Early reload skipped — the player is being reloaded onto the AVC variant list …` once per break. Same idea as ryanbr/TwitchAdSolutions 68.5.97. vaft only
+
+### Tests
+- 941 checks: codec-swap as a hard reload with a new token that is never skipped as healthy, the 3 s settle window (inside, outside, logged once, re-armed at break end), and the real `processM3U8` on an HEVC variant posting exactly one codec-swap reload and no early reload. Each change was checked by reverting it: every revert fails the suite.
+
 ## v68.19.1 (2026-12-07)
 
 ### Fixed

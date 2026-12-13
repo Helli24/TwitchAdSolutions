@@ -58,7 +58,7 @@ function workerTests(format) {
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
         'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
+        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
 
@@ -148,12 +148,70 @@ function workerTests(format) {
     assertDeepEq(W.parseBackupCandidate('picture-by-picture'), { playerType: 'picture-by-picture', platform: 'web', hasPlatformSuffix: false }, 'a dash without a platform suffix is part of the type');
     assertDeepEq(W.parseBackupCandidate('mobile_web'), { playerType: 'mobile_web', platform: 'web', hasPlatformSuffix: false }, 'mobile_web unchanged');
     const gqlBodies = [];
-    const loadedAccessToken = format.loadWorker(['parseBackupCandidate', 'getAccessToken']);
+    const loadedAccessToken = format.loadWorker(['parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'getAccessToken']);
     loadedAccessToken.gqlRequest = (body) => { gqlBodies.push(body); return 'sent'; };
     loadedAccessToken.getAccessToken('chan', 'site-PS4');
     loadedAccessToken.getAccessToken('chan', 'autoplay');
     loadedAccessToken.getAccessToken('chan', 'popout');
     assertDeepEq(gqlBodies.map((b) => b.variables.playerType + '/' + b.variables.platform), ['site/ps4', 'autoplay/android', 'popout/web'], 'the token request carries the parsed player type and platform');
+    gqlBodies.length = 0;
+    const signedOutFlags = [];
+    loadedAccessToken.gqlRequest = (body, signedOut) => { signedOutFlags.push(signedOut); return 'sent'; };
+    loadedAccessToken.getAccessToken('chan', 'site', true);
+    loadedAccessToken.getAccessToken('chan', 'site', false);
+    loadedAccessToken.getAccessToken('chan', 'site');
+    assertDeepEq(signedOutFlags, [true, false, false], 'getAccessToken passes signedOut on to gqlRequest only when it is true');
+
+    section('signed-out backup tokens (68.20.0)');
+    const gql = format.loadWorker(['gqlRequest']);
+    const posted = [];
+    gql.postMessage = (msg) => posted.push(msg);
+    gql.pendingFetchRequests = new Map();
+    gql.setTimeout = () => 0;
+    gql.ClientID = 'client-id';
+    gql.ClientVersion = 'client-version';
+    gql.ClientSession = 'page-session';
+    gql.AuthorizationHeader = 'OAuth secret';
+    gql.ClientIntegrityHeader = 'integrity';
+    gql.GQLDeviceID = 'pagedeviceid';
+    gql.gqlRequest({ operationName: 'PlaybackAccessToken' });
+    gql.gqlRequest({ operationName: 'PlaybackAccessToken' }, true);
+    gql.gqlRequest({ operationName: 'PlaybackAccessToken' }, true);
+    const signedInHeaders = posted[0].value.options.headers;
+    const signedOutHeaders = posted[1].value.options.headers;
+    assertEq(signedInHeaders.Authorization, 'OAuth secret', 'signed in: the login is sent');
+    assertEq(signedInHeaders['X-Device-Id'], 'pagedeviceid', "signed in: the page's device id is sent");
+    assertDeepEq(Object.keys(signedOutHeaders).sort(), ['Client-ID', 'Client-Version', 'X-Device-Id'], 'signed out: no login, integrity token or session id');
+    assert(/^[a-z0-9]{32}$/.test(signedOutHeaders['X-Device-Id']) && signedOutHeaders['X-Device-Id'] !== 'pagedeviceid', 'signed out: a separate random device id');
+    assertEq(posted[2].value.options.headers['X-Device-Id'], signedOutHeaders['X-Device-Id'], 'signed out: the device id stays the same for the worker');
+
+    const so = format.loadWorker(['useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult']);
+    const soLogs = [];
+    so.console = { log: (m) => soLogs.push(String(m)) };
+    so.BackupTokensSignedOut = true;
+    const soInfo = { SignedInBackupFallback: false, SignedOutBackupFailures: 0, BackupEncodingsM3U8Cache: { site: 'x' }, BackupSessionStartedAt: { site: 1 }, BackupSessionAdSince: { site: 1 } };
+    assertEq(so.useSignedOutBackupToken(soInfo), true, 'signed out by default');
+    so.BackupTokensSignedOut = false;
+    assertEq(so.useSignedOutBackupToken(soInfo), false, 'opt-out: signed in');
+    so.BackupTokensSignedOut = true;
+    const usherUrl = new URL('https://usher.ttvnw.net/api/channel/hls/chan.m3u8?play_session_id=pagesession&allow_source=true');
+    so.applyBackupPlaySession(usherUrl, true);
+    assert(/^[0-9a-f]{32}$/.test(usherUrl.searchParams.get('play_session_id')), 'signed out: the backup gets its own play_session_id');
+    assertEq(usherUrl.searchParams.get('allow_source'), 'true', 'signed out: the other usher parameters stay');
+    const pageUsherUrl = new URL('https://usher.ttvnw.net/api/channel/hls/chan.m3u8?play_session_id=pagesession');
+    so.applyBackupPlaySession(pageUsherUrl, false);
+    assertEq(pageUsherUrl.searchParams.get('play_session_id'), 'pagesession', "signed in: the page's play_session_id stays");
+    assertEq(so.noteSignedOutBackupResult(soInfo, false, 'a'), false, 'first failure: still signed out');
+    assertEq(so.noteSignedOutBackupResult(soInfo, true, 'b'), false, 'a usable backup resets the count');
+    so.noteSignedOutBackupResult(soInfo, false, 'c');
+    so.noteSignedOutBackupResult(soInfo, false, 'd');
+    assertEq(soInfo.SignedInBackupFallback, false, 'two failures in a row: still signed out');
+    assertEq(so.noteSignedOutBackupResult(soInfo, false, 'usher HTTP 403 for site'), true, 'the third failure in a row switches to signed in');
+    assertEq(soInfo.SignedInBackupFallback, true, 'fallback flag set');
+    assertDeepEq(Object.keys(soInfo.BackupEncodingsM3U8Cache), [], 'the signed-out sessions are dropped');
+    assertEq(so.useSignedOutBackupToken(soInfo), false, 'after the fallback the stream is signed in');
+    assert(soLogs.some((l) => l.includes('3 times in a row (last: usher HTTP 403 for site)')), 'the fallback is logged once with its reason');
+    assertEq(so.noteSignedOutBackupResult(soInfo, false, 'e'), false, 'after the fallback nothing more is counted');
 
     section('stripAdSegments');
     W.AdSegmentCache = new Map();
@@ -994,7 +1052,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -1029,8 +1087,10 @@ async function backupTests(format) {
     let adTypes = new Set();
     let failingTokenTypes = new Set();
     const requested = [];
-    W.getAccessToken = async (channel, playerType) => {
+    const requestedSignedOut = [];
+    W.getAccessToken = async (channel, playerType, signedOut) => {
         requested.push(playerType);
+        requestedSignedOut.push(signedOut);
         if (failingTokenTypes.has(playerType)) return { status: 500, text: async () => 'error' };
         return { status: 200, json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: playerType } } }) };
     };
@@ -1062,6 +1122,8 @@ async function backupTests(format) {
     let out = await W.processM3U8(variantUrl, nativeAds(1000), realFetch);
     assertEq(info.ActiveBackupPlayerType, 'autoplay', 'autoplay clean: autoplay is committed');
     assertDeepEq(requested, ['autoplay'], 'autoplay clean: only autoplay is requested');
+    assertDeepEq(requestedSignedOut, [true], 'the backup token is requested signed out (68.20.0)');
+    assert(/^[0-9a-f]{32}$/.test(usherRequests[usherRequests.length - 1].searchParams.get('play_session_id') || ''), 'the backup usher request has its own play_session_id (68.20.0)');
     assert(out.includes('autoplay.backup.invalid/live-'), 'autoplay clean: the player gets the autoplay segments');
     await breakEnd(info, 1010);
     assertEq(info.IsShowingAd, false, 'three clean polls end the break');
@@ -1109,6 +1171,23 @@ async function backupTests(format) {
     assert(logs.some((l) => l.includes('All backup player types ad-laden — taking embed')), 'opt-out: the unchanged last-resort log');
     W.PictureByPictureBackup = true;
     await breakEnd(info, 5010);
+
+    section('signed-out fallback in the probe loop (68.20.0)');
+    info = newTrackedStream();
+    adTypes = new Set();
+    requested.length = 0;
+    requestedSignedOut.length = 0;
+    const forbiddenUsher = async (url) => new URL(url).hostname === 'usher.ttvnw.net' && requestedSignedOut[requestedSignedOut.length - 1] === true
+        ? { status: 403, text: async () => 'subscriber only' }
+        : realFetch(url);
+    await W.processM3U8(variantUrl, nativeAds(4000), forbiddenUsher);
+    assertEq(info.SignedInBackupFallback, true, 'three signed-out usher 403s switch the stream to signed-in tokens');
+    assertDeepEq(requestedSignedOut.slice(0, 3), [true, true, true], 'the first three tokens were signed out');
+    assert(requestedSignedOut.slice(3).length > 0 && requestedSignedOut.slice(3).every((v) => v === false), 'every later token is signed in');
+    assert(info.ActiveBackupPlayerType !== null, 'a signed-in backup is committed in the same search');
+    await breakEnd(info, 4010);
+    info = newTrackedStream();
+    assertEq(info.SignedInBackupFallback, false, 'a new stream starts signed out again');
 
     section('picture-by-picture fast path (68.16.2)');
     // Field log #36 (v117): every other type ad-laden, picture-by-picture clean, found after 6.6s / 7 tokens

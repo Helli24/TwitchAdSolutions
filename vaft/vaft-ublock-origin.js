@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 125;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 126;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -133,6 +133,7 @@ twitch-videoad.js text/javascript
         scope.BackupTokensSignedOut = true;// Fork (68.20.0, from ryanbr 68.5.124/68.5.126, ryanbr#370): backup tokens without the login, integrity token and session id, with their own device id; the page's own stream stays signed in. Opt-out: twitchAdSolutions_backupTokensSignedOut=false
         scope.SignedOutDeviceID = null;// Fork (68.20.0): random device id for signed-out backup tokens, made on first use, kept for the worker's lifetime
         scope.SignedOutFailureLimit = 3;// Fork (68.20.0): signed-out backups without a usable playlist in a row before a stream goes back to signed-in backup tokens
+        scope.BackupLiveMarkerMinLive = 2;// Fork (68.20.1, as ryanbr 68.5.118): live segments behind a backup's held ad block before LiveMarkerBreakEnd counts the backup as ad-free
         scope.CodecSwapSettleMs = 3000;// Fork (68.19.2): no early reload for this long after the codec-swap reload
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
@@ -218,6 +219,7 @@ twitch-videoad.js text/javascript
             LoggedWholeBreakKeepThisBreak: false,
             LastFreshProbeAt: 0,// Fork (68.18.0): when an ad-laden backup session was last replaced (one per FreshProbeIntervalMs)
             LoggedNoRecoveryReplayThisBreak: false,
+            LoggedBackupAdOverThisBreak: false,// Fork (68.20.1): a backup was counted as past its ad by the live marker (logged once per break)
             CodecSwapAt: 0,// Fork (68.19.2): when the HEVC/AV1 -> AVC codec-swap reload was requested; the early reload stays off for CodecSwapSettleMs after it
             LoggedEarlyReloadAfterCodecSwapThisBreak: false,
             SignedInBackupFallback: false,// Fork (68.20.0): signed-out backups gave nothing usable; this stream's backup tokens are signed in
@@ -882,6 +884,14 @@ twitch-videoad.js text/javascript
             }
         }
         return urls;
+    }
+    // Fork (68.20.1, from ryanbr 68.5.118): a backup playlist counts as ad-free once Twitch's live marker follows its last
+    // ad and BackupLiveMarkerMinLive live segments follow the held ad block; the leftover ad segments get a blank segment when it is served
+    function backupPlaylistHasAds(textStr) {
+        if (!hasAdTags(textStr)) {
+            return false;
+        }
+        return !(LiveMarkerBreakEnd && SimulatedAdsDepth === 0 && getLiveMarkerAdOver(textStr, BackupLiveMarkerMinLive).over);
     }
     function hasAdTags(textStr) {
         return AdSignifiers.some((s) => s && textStr.includes(s));
@@ -2039,20 +2049,25 @@ twitch-videoad.js text/javascript
                                     break;
                                 }
                                 if (m3u8Text) {
+                                    const m3u8HasAds = backupPlaylistHasAds(m3u8Text);
+                                    if (!m3u8HasAds && hasAdTags(m3u8Text) && !streamInfo.LoggedBackupAdOverThisBreak) {
+                                        streamInfo.LoggedBackupAdOverThisBreak = true;
+                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') is past its ad — marked live with ' + getLiveMarkerAdOver(m3u8Text, BackupLiveMarkerMinLive).trailingLive + ' live segments behind it; counting it as ad-free, its leftover ad segments are blanked (LiveMarkerBreakEnd)');
+                                    }
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
                                     }
                                     if (streamInfo.BackupSessionReplacedAt[playerType]) {
-                                        console.log('[AD DEBUG] New backup session (' + playerType + ') after the replacement: ' + (hasAdTags(m3u8Text) ? 'has ads too (its own preroll)' : 'clean'));
+                                        console.log('[AD DEBUG] New backup session (' + playerType + ') after the replacement: ' + (m3u8HasAds ? 'has ads too (its own preroll)' : 'clean'));
                                         delete streamInfo.BackupSessionReplacedAt[playerType];
                                     }
-                                    if (!hasAdTags(m3u8Text) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
+                                    if (!m3u8HasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
                                         const cleanAfterAdsSince = streamInfo.BackupSessionAdSince[playerType];
                                         if (cleanAfterAdsSince) {
                                             console.log('[AD DEBUG] Backup session (' + playerType + ') became clean after ' + Math.round((Date.now() - cleanAfterAdsSince) / 1000) + 's of ads (session ' + Math.round((Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || cleanAfterAdsSince)) / 1000) + 's old)');
                                         }
                                         delete streamInfo.BackupSessionAdSince[playerType];
-                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !hasAdTags(m3u8Text)) {
+                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !m3u8HasAds) {
                                             const prevType = streamInfo.LastCommittedBackupPlayerType;
                                             if (prevType && prevType !== playerType) {
                                                 console.log('[AD DEBUG] Cycle switched to different clean type (' + playerType + ', was ' + prevType + ') during freeze — recovered without reload');
@@ -2069,7 +2084,7 @@ twitch-videoad.js text/javascript
                                         backupM3u8 = m3u8Text;
                                         break;
                                     }
-                                    if (hasAdTags(m3u8Text)) {
+                                    if (m3u8HasAds) {
                                         if (!streamInfo.BackupSessionAdSince[playerType]) {
                                             streamInfo.BackupSessionAdSince[playerType] = Date.now();
                                         }
@@ -2086,7 +2101,7 @@ twitch-videoad.js text/javascript
                                     }
                                     // Fork: only the first commit of a break may take an unchecked playlist; with a backup already
                                     // active, an ad-laden one goes to the last-resort choice below (which keeps the active type)
-                                    if ((isFullyCachedPlayerType || isDoingMinimalRequests) && (!streamInfo.ActiveBackupPlayerType || !hasAdTags(m3u8Text))) {
+                                    if ((isFullyCachedPlayerType || isDoingMinimalRequests) && (!streamInfo.ActiveBackupPlayerType || !m3u8HasAds)) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
                                         break;
@@ -2097,7 +2112,7 @@ twitch-videoad.js text/javascript
                                     // caused the v58 freeze regression (issue #112) because the strip+recovery
                                     // loop would engage even when a clean alternate was available on another
                                     // player type.
-                                    if (hasAdTags(m3u8Text) && playerType !== 'picture-by-picture' && playerType !== 'picture-by-picture-android') {
+                                    if (m3u8HasAds && playerType !== 'picture-by-picture' && playerType !== 'picture-by-picture-android') {
                                         lastResortPlayerType = playerType;
                                         lastResortM3u8 = m3u8Text;
                                         if (playerType === streamInfo.ActiveBackupPlayerType) {
@@ -2106,13 +2121,13 @@ twitch-videoad.js text/javascript
                                     }
                                     // Fork (KeepBackupSessions): keep this session; a new token would start a new preroll
                                     // (60s of ads in this session, not session age: a warm session started long ago keeps its chance)
-                                    if (hasAdTags(m3u8Text) && shouldKeepAdLadenSession(streamInfo, playerType, Date.now())) {
+                                    if (m3u8HasAds && shouldKeepAdLadenSession(streamInfo, playerType, Date.now())) {
                                         keepAdLadenSession = true;
                                         if (Date.now() - streamInfo.BackupSessionAdSince[playerType] >= BackupSessionMaxAdAgeMs && !streamInfo.LoggedWholeBreakKeepThisBreak) {
                                             streamInfo.LoggedWholeBreakKeepThisBreak = true;
                                             console.log('[AD DEBUG] Backup sessions kept past ' + Math.round(BackupSessionMaxAdAgeMs / 1000) + 's of ads — ' + (streamInfo.IsMidroll ? WholeBreakSessionTypes.join(' and ') + ' for the whole midroll, ' : '') + 'one session gets a new token every ' + Math.round(FreshProbeIntervalMs / 1000) + 's (StaggeredBackupSessions)');
                                         }
-                                    } else if (hasAdTags(m3u8Text) && KeepBackupSessions) {
+                                    } else if (m3u8HasAds && KeepBackupSessions) {
                                         // Fork (diagnostic, 68.15.2): field log #36 had no trace of these replacements
                                         streamInfo.BackupSessionReplacedAt[playerType] = Date.now();
                                         streamInfo.LastFreshProbeAt = Date.now();
@@ -2148,7 +2163,7 @@ twitch-videoad.js text/javascript
                 backupPlayerType = resortType;
                 backupM3u8 = activeResortM3u8 || lastResortM3u8;
                 streamInfo.AllBackupsAdLaden = true;
-            } else if (backupM3u8 && !hasAdTags(backupM3u8)) {
+            } else if (backupM3u8 && !backupPlaylistHasAds(backupM3u8)) {
                 streamInfo.AllBackupsAdLaden = false;
             }
             if (!backupM3u8 && fallbackM3u8) {
@@ -2226,11 +2241,11 @@ twitch-videoad.js text/javascript
                     }
                 }
                 textStr = backupM3u8;
-                streamInfo.ActiveBackupWasClean = !hasAdTags(backupM3u8);
+                streamInfo.ActiveBackupWasClean = !backupPlaylistHasAds(backupM3u8);
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
-                    const backupHasAds = hasAdTags(backupM3u8);// Fork: an ad-laden commit is never pinned and says so in the log
+                    const backupHasAds = backupPlaylistHasAds(backupM3u8);// Fork: an ad-laden commit is never pinned and says so in the log
                     if (!backupHasAds && backupPlayerType !== 'site-PS4') {
                         streamInfo.LastBreakPictureByPictureWon = backupPlayerType === 'picture-by-picture';// Fork (68.16.2); site-PS4 only covers prerolls, so it leaves this as it is
                     }
@@ -2428,6 +2443,7 @@ twitch-videoad.js text/javascript
                     delete streamInfo.BackupSessionAdSince[type];
                 }
                 streamInfo.LoggedNoRecoveryReplayThisBreak = false;
+                streamInfo.LoggedBackupAdOverThisBreak = false;
                 // Fork: recovery segments belong to this break; a later break must not replay them
                 streamInfo.RecoverySegments = [];
                 streamInfo.RecoveryStartSeq = undefined;

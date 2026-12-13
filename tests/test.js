@@ -58,7 +58,7 @@ function workerTests(format) {
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
         'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
+        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
 
@@ -1052,7 +1052,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -1640,6 +1640,48 @@ async function backupTests(format) {
     assertEq(markerInfo.IsShowingAd, true, 'opt-out: the break waits for the leftover markers as before');
     W.LiveMarkerBreakEnd = true;
     await breakEnd(markerInfo, 60);
+
+    section('backup past its ad by the live marker (68.20.1)');
+    assertEq(W.BackupLiveMarkerMinLive, 2, 'two live segments behind a backup\'s held ad block are enough');
+    assertEq(W.backupPlaylistHasAds(markerPlaylist(10, 3, 2)), false, 'marker and 2 live segments: the backup counts as ad-free');
+    assertEq(W.backupPlaylistHasAds(markerPlaylist(10, 3, 1)), true, 'only 1 live segment: still an ad');
+    assertEq(W.backupPlaylistHasAds(markerPlaylist(10, 3, 4, { marker: false })), true, 'no marker: still an ad');
+    assertEq(W.backupPlaylistHasAds(markerPlaylist(10, 3, 4, { laterAd: true })), true, 'a later ad: still an ad');
+    assertEq(W.backupPlaylistHasAds(nativeClean(10)), false, 'a clean playlist has no ads');
+    W.LiveMarkerBreakEnd = false;
+    assertEq(W.backupPlaylistHasAds(markerPlaylist(10, 3, 2)), true, 'opt-out: the leftover markers count as an ad');
+    W.LiveMarkerBreakEnd = true;
+    const pastAdFetch = async (url) => {
+        const parsed = new URL(url);
+        if (parsed.hostname === 'usher.ttvnw.net') return realFetch(url);
+        const host = parsed.hostname.split('.')[0];
+        return { status: 200, text: async () => markerPlaylist(30, 3, 2).replace(/native\.invalid/g, host + '.backup.invalid') };
+    };
+    info = newTrackedStream();
+    requested.length = 0;
+    logs.length = 0;
+    W.AdSegmentCache = new Map();
+    out = await W.processM3U8(variantUrl, nativeAds(5000), pastAdFetch);
+    assertDeepEq(requested, ['autoplay'], 'a backup past its ad is taken at once');
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'it is committed');
+    assertEq(info.ActiveBackupWasClean, true, 'it counts as a clean commit');
+    assert(out.includes('autoplay.backup.invalid/live-'), 'the player gets its live segments');
+    assert(W.AdSegmentCache.has('https://autoplay.backup.invalid/held-30.ts'), 'its leftover ad segments are answered with a blank segment');
+    assertEq(logs.filter((l) => l.includes('is past its ad')).length, 1, 'logged once');
+    await W.processM3U8(variantUrl, nativeAds(5003), pastAdFetch);
+    assertEq(logs.filter((l) => l.includes('is past its ad')).length, 1, 'only once per break');
+    await breakEnd(info, 5010);
+    assertEq(info.LoggedBackupAdOverThisBreak, false, 'the log is re-armed at break end');
+    // Mid-break: every backup carried ads on the first poll, then one is past its ad
+    info = newTrackedStream();
+    adTypes = new Set([...allSourceTypes, 'picture-by-picture']);
+    await W.processM3U8(variantUrl, nativeAds(6000), realFetch);
+    assertEq(info.AllBackupsAdLaden, true, 'first poll: every backup carries ads');
+    await W.processM3U8(variantUrl, nativeAds(6003), pastAdFetch);
+    assertEq(info.AllBackupsAdLaden, false, 'a backup past its ad clears AllBackupsAdLaden');
+    assertEq(info.ActiveBackupWasClean, true, 'and is a clean commit');
+    adTypes = new Set();
+    await breakEnd(info, 6010);
 
     section('site-PS4 backup (68.15.0)');
     // Since Dec 2 every web backup type can carry the preroll; site on platform ps4 was clean on prerolls

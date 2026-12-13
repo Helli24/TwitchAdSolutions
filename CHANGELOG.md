@@ -1,3 +1,12 @@
+## v68.20.1 (2026-12-13)
+
+### Changed
+- **A backup whose ad is over is used at once** — ported from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) 68.5.118. After an ad, Twitch keeps the ad and its markers at the front of a playlist for about 30 more seconds while live video queues up behind it. Since 68.19.0 vaft ends the break on the main stream as soon as Twitch's live marker follows the last ad, but a backup stream in that state still counted as ad-laden, so vaft kept waiting (black picture) though that backup already had live video. A backup now counts as ad-free once the live marker follows its last ad and 2 live segments follow its held ad block; its leftover ad segments are answered with a blank segment. Logged once per break: `Backup stream (…) is past its ad — marked live with N live segments behind it …`. Follows `twitchAdSolutions_liveMarkerBreakEnd` (off: as before).
+- ryanbr's hiding of Twitch's "taking an ad break" card (68.5.119/68.5.120) is not ported: he removed it again in 68.5.122 because the card still showed, and left it to ad-block filter lists.
+
+### Tests
+- 1031 checks: the backup rule (2 live segments, no marker, a later ad, the opt-out), and the real `processM3U8` taking a backup past its ad at once as a clean commit, blanking its leftover ad segments, logging once per break, and clearing `AllBackupsAdLaden` mid-break. Each change was checked by reverting it.
+
 ## v68.20.0 (2026-12-13)
 
 ### Changed

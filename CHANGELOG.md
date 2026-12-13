@@ -1,3 +1,14 @@
+## v68.20.3 (2026-12-13)
+
+### Fixed
+- **No seconds replayed at the end of a blocked ad** — field log (v127, page opened during a preroll, clean `site-PS4` backup): at the end of the break 1-3 seconds played two or three times. Two causes:
+  - **Return to the live stream.** At the switch the backup is renumbered onto the live stream's numbering (`alignBackupSequence`). The live stream numbers its ad segments too, and every ad ends on a short segment (0.2-1.2s), so after the ad its live video is numbered `ceil(ad segments − ad seconds / 2)` higher than the same video on the backup (rule from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions)' CLAUDE.md; ryanbr's capture `midroll-pageopen2`: 32 segments for 60.5s of ads, live video at 32 where the backup has it at about 30). For the three polls before the break ends, vaft handed the player the live playlist unchanged, so the player took about two segments it had already shown as new and played them again. The first live playlist after a backup is now renumbered onto the numbering the player got last, matched by `PROGRAM-DATE-TIME` to the nearest segment, and every live playlist after it keeps that until the player is reloaded. Logged as `Back on the main stream after the … backup — player got up to segment N (time), main has M (time): renumbering main by …`. Follows `twitchAdSolutions_alignBackupSequence` (off: as before).
+  - **Start after the end-of-break reload.** The reloaded player started 13.2s behind live, and vaft only moved it to the live edge after a fixed 3s, during which it showed video the backup had already shown. A stream opened during a preroll carries `#EXT-X-START:TIME-OFFSET=0` until Twitch releases the held ad block, which tells a new player to start at the front of the playlist; it is now dropped from a playlist that Twitch's live marker shows is past its ad (ryanbr drops it the same way in his early release, 68.5.81). After a hard reload vaft also checks the new video every 250ms and moves it to the live edge as soon as it is more than 5s behind; the 3s check stays as the fallback. The `Post-hard-reload seek to live` line now says how soon after the reload it happened.
+- The segment length used to match playlists by time is now the longest segment instead of the first one: a playlist starting with the short last segment of an ad gave a wrong offset.
+
+### Tests
+- 1121 checks: the real `processM3U8` through a preroll modeled on ryanbr's capture (backup renumbered by −855 at the switch, main renumbered by −2 on its return so no video is replayed, kept on the following polls, reset by the end-of-break reload, left alone with the opt-out), `#EXT-X-START` dropped, nearest rounding and the segment length, and the real `doTwitchPlayerTask` seeking the new video to the live edge at once while never touching the old one. Each change was checked by reverting it (13 reverts, each fails a test).
+
 ## v68.20.2 (2026-12-13)
 
 ### Fixed

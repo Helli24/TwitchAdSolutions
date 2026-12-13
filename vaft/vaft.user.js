@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.20.2
+// @version      68.20.3
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 127;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 128;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -120,6 +120,7 @@
         scope.SimulatedAdsDepth = 0;
         scope.PlayerBufferingFix = true;// If true this will pause/play the player when it gets stuck buffering
         scope.PlayerBufferingDelay = 600;// How often should we check the player state (in milliseconds)
+        scope.PostReloadLiveEdgePollMs = 250;// Fork (68.20.3): how often the new <video> is checked for the live-edge seek right after a hard reload
         scope.PlayerBufferingSameStateCount = 3;// How many times of seeing the same player state until we trigger pause/play (it will only trigger it one time until the player state changes again)
         scope.PlayerBufferingDangerZone = 0.5;// Lowered 1 → 0.5: at the live edge with thin-but-functional buffer (~0.7-0.95s), the AND check (positionFrozen + bufferDuration < DangerZone) was firing on real momentary stalls — but the pause/play "fix" interacts badly with Twitch's playback-monitor (snaps to "buffered region 0.04xxx"), creating a self-sustaining cascade where each fix degrades currentTime. Lower threshold confines firing to truly-drained buffer states (<0.5s) where intervention is unambiguously needed.
         scope.PlayerBufferingDoPlayerReload = false;// If true this will do a player reload instead of pause/play (player reloading is better at fixing the playback issues but it takes slightly longer)
@@ -265,6 +266,9 @@
             EscapeHatchFired: false,
             LastBreakUsedEscapeHatch: false,// FastAutoplayFirstTry: set when a break commits autoplay via PreferLowQualityBackup escape hatch (= all 4 Source types contaminated this break). Read at next break's backup-search entry to prepend autoplay first. Reset when a Source-tier type wins (channel recovered).
             BackupSequenceOffset: null,// AlignBackupSequence: media-sequence offset (native - backup) fixed at the backup switch, applied to every backup poll of the break; null = not computed
+            LastServedBackupM3U8: null,// Fork (68.20.3): the last backup playlist the player got (renumbered); alignReturnFromBackup matches the next main playlist to it
+            LastServedBackupType: null,// Fork (68.20.3): its player type, for the return log
+            ReturnSequenceOffset: 0,// Fork (68.20.3): offset applied to every main playlist after a return from a backup, until the player is reloaded
             LastUnmatchedAdDiagAt: 0,// Diagnostic: last time a native playlist without known ad signifiers carried non-live segment titles (rate limit)
             FastAutoplayConsecutive: 0,// Count of consecutive breaks won by fast-autoplay without testing Source-tier. Triggers periodic re-probe to detect channel recovery (Twitch reversing CSAI delivery). Reset when full Source-tier probe runs or Source-tier wins.
             // Reload cooldown
@@ -428,6 +432,7 @@
                     ${videoCodecFamily.toString()}
                     ${getBackupSequenceOffset.toString()}
                     ${shiftMediaSequence.toString()}
+                    ${alignReturnFromBackup.toString()}
                     ${describeRequestUrl.toString()}
                     ${noteUntrackedPlaylist.toString()}
                     ${planUntrackedAdReload.toString()}
@@ -1321,13 +1326,16 @@
     // backup playlist's media-sequence numbers onto the native numbering: (native last seq - backup
     // last seq) minus the PROGRAM-DATE-TIME difference of the newest segments in whole segments,
     // rounded down so the first new backup segment overlaps the native buffer instead of leaving a gap.
-    // Returns 0 when either playlist lacks a sequence or a PDT.
-    function getBackupSequenceOffset(nativeM3u8, backupM3u8) {
+    // Returns 0 when either playlist lacks a sequence or a PDT. Fork (68.20.3): nearest = true rounds to the
+    // nearest segment instead (the return from a backup, alignReturnFromBackup), and the segment length is the
+    // longest #EXTINF: every ad ends on a short segment (0.2-1.2s), which at the front of a playlist was taken
+    // as the length of every segment.
+    function getBackupSequenceOffset(nativeM3u8, backupM3u8, nearest) {
         const seqInfo = (m3u8) => {
             const first = parseInt((m3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1]);
             const count = (m3u8.match(/#EXTINF/g) || []).length;
             const pdts = m3u8.match(/#EXT-X-PROGRAM-DATE-TIME:[^\n]+/g);
-            const segDur = parseFloat((m3u8.match(/#EXTINF:([\d.]+)/) || [])[1]);
+            const segDur = Math.max(0, ...(m3u8.match(/#EXTINF:[\d.]+/g) || []).map((tag) => parseFloat(tag.substring(8)) || 0));
             return {
                 first: first,
                 last: first + count - 1,
@@ -1340,8 +1348,41 @@
         if (isNaN(nativeInfo.last) || isNaN(backupInfo.last) || isNaN(nativeInfo.newest) || isNaN(backupInfo.newest)) {
             return { offset: 0, nativeInfo: nativeInfo, backupInfo: backupInfo };
         }
-        const offset = (nativeInfo.last - backupInfo.last) - Math.floor((nativeInfo.newest - backupInfo.newest) / 1000 / backupInfo.segDur);
+        const steps = (nativeInfo.newest - backupInfo.newest) / 1000 / backupInfo.segDur;
+        const offset = (nativeInfo.last - backupInfo.last) - (nearest ? Math.round(steps) : Math.floor(steps));
         return { offset: offset, nativeInfo: nativeInfo, backupInfo: backupInfo };
+    }
+    // Fork (68.20.3, AlignBackupSequence): the return from a backup to the main stream (worker-serialized).
+    // The backup was renumbered onto the main stream's numbering at the switch, matched by PROGRAM-DATE-TIME.
+    // The main stream numbers its ad segments too, and every ad ends on a short segment, so after the ad its
+    // live video is numbered ceil(ad segments - ad seconds / 2) higher than the same video on the backup
+    // (rule: ryanbr/TwitchAdSolutions CLAUDE.md; fixture midroll-pageopen2: 32 segments for 60.5s, live at 32
+    // where the backup has it at about 30). The player takes the numbers after the last backup segment it got
+    // as new video and plays those seconds again (field log v127: 1-3s twice at the end of a preroll). So the
+    // first main playlist after a backup is renumbered onto the numbering the player got last, matched by
+    // PROGRAM-DATE-TIME to the nearest segment, and processM3U8 applies the sum (ReturnSequenceOffset) to every
+    // main playlist until the player is reloaded.
+    function alignReturnFromBackup(textStr, streamInfo) {
+        const served = streamInfo.LastServedBackupM3U8;
+        if (!served) {
+            return textStr;
+        }
+        streamInfo.LastServedBackupM3U8 = null;
+        if (!AlignBackupSequence) {
+            return textStr;
+        }
+        const alignment = getBackupSequenceOffset(served, textStr, true);
+        const offset = alignment.offset;
+        const servedInfo = alignment.nativeInfo;
+        const mainInfo = alignment.backupInfo;
+        if (isNaN(servedInfo.newest) || isNaN(mainInfo.newest) || isNaN(servedInfo.last) || isNaN(mainInfo.last)) {
+            return textStr;
+        }
+        streamInfo.ReturnSequenceOffset += offset;
+        const fmt = (ms) => new Date(ms).toISOString().substring(11, 23);
+        console.log('[AD DEBUG] Back on the main stream after the ' + streamInfo.LastServedBackupType + ' backup — player got up to segment ' + servedInfo.last + ' (' + fmt(servedInfo.newest) + '), main has ' +
+            mainInfo.last + ' (' + fmt(mainInfo.newest) + ')' + (offset !== 0 ? ': renumbering main by ' + (offset > 0 ? '+' : '') + offset + ' so the player does not replay or skip video' : ': numbering lines up'));
+        return shiftMediaSequence(textStr, offset);
     }
     // Shifts #EXT-X-MEDIA-SEQUENCE and Twitch's #EXT-X-TWITCH-LIVE-SEQUENCE by offset (worker-serialized).
     // Sequence numbers must not go below 0 (HLS: decimal-integer). At a preroll the native playlist is
@@ -1620,7 +1661,14 @@
         if (HasTriggeredPlayerReload) {
             HasTriggeredPlayerReload = false;
             streamInfo.LastPlayerReload = Date.now();
+            // Fork (68.20.3): a reloaded player starts a new numbering; the return alignment belongs to the old one
+            streamInfo.ReturnSequenceOffset = 0;
+            streamInfo.LastServedBackupM3U8 = null;
         }
+        if (streamInfo.ReturnSequenceOffset) {
+            textStr = shiftMediaSequence(textStr, streamInfo.ReturnSequenceOffset);
+        }
+        let servedBackupType = null;// Fork (68.20.3): set when this poll hands the player a backup playlist
         // Detection diagnostic: if Twitch shuts a stream down (anti-ad-block detection
         // response observed in field reports), the m3u8 transitions to a stream-end shape
         // — `EXT-X-ENDLIST` present and no `#EXTINF:` segment lines. Log once per stream
@@ -1650,13 +1698,21 @@
             const adOver = getLiveMarkerAdOver(textStr, 4);
             if (adOver.over) {
                 haveAdTags = false;
+                // Fork (68.20.3): a session opened during a preroll carries #EXT-X-START:TIME-OFFSET=0 until Twitch
+                // releases the held ad block, so a player reloaded at the end of the break started at the front of
+                // the playlist, behind live (field log v127: 13.2s), and replayed video the backup had shown. ryanbr
+                // drops it the same way (earlyReleasePlaylist, ryanbr/TwitchAdSolutions 68.5.81).
+                const hadStartOffset = /^#EXT-X-START:/m.test(textStr);
+                if (hadStartOffset) {
+                    textStr = textStr.replace(/^#EXT-X-START:[^\n]*\n?/gm, '');
+                }
                 const heldAt = Date.now();
                 for (const heldUrl of getHeldAdSegmentUrls(textStr)) {
                     AdSegmentCache.set(heldUrl, heldAt);
                 }
                 streamInfo.LiveMarkerCleanPolls++;
                 if (streamInfo.LiveMarkerCleanPolls === 1) {
-                    console.log('[AD DEBUG] Playlist marked live after the last ad, ' + adOver.trailingLive + ' live segments behind the held ad block — counting its leftover ad markers as clean (LiveMarkerBreakEnd)');
+                    console.log('[AD DEBUG] Playlist marked live after the last ad, ' + adOver.trailingLive + ' live segments behind the held ad block — counting its leftover ad markers as clean (LiveMarkerBreakEnd)' + (hadStartOffset ? '; dropping its #EXT-X-START so a reloaded player starts at the live edge' : ''));
                 }
             }
         }
@@ -2352,6 +2408,7 @@
                     }
                 }
                 textStr = backupM3u8;
+                servedBackupType = backupPlayerType;
                 streamInfo.ActiveBackupWasClean = !backupPlaylistHasAds(backupM3u8);
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
@@ -2654,7 +2711,12 @@
             activeBackupPlayerType: streamInfo.ActiveBackupPlayerType,
             allBackupsAdLaden: streamInfo.IsShowingAd && streamInfo.AllBackupsAdLaden === true
         });
-        return textStr;
+        if (servedBackupType) {
+            streamInfo.LastServedBackupM3U8 = textStr;
+            streamInfo.LastServedBackupType = servedBackupType;
+            return textStr;
+        }
+        return alignReturnFromBackup(textStr, streamInfo);
     }
     function parseAttributes(str) {
         if (!str) return {};
@@ -4125,9 +4187,26 @@
             if (hardReload || refreshToken) {
                 playerBufferState.weJustPaused = Date.now();
             }
+            const videoBeforeReload = getPlayerVideoElement();
+            const reloadedAt = Date.now();
             playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });
             postTwitchWorkerMessage('TriggeredPlayerReload');
             player.play()?.catch?.(() => {});
+            // Fork (68.20.3): after a hard reload, jump to the live edge as soon as the new <video> has data instead
+            // of after a fixed 3000ms: until then the player plays video from behind live that the backup already
+            // showed (field log v127: 13.2s behind, 3s replayed). The 3000ms check below stays as the fallback.
+            let liveEdgeDone = false;
+            const liveEdgeTimer = hardReload ? setInterval(() => {
+                try {
+                    const cur = getPlayerVideoElement();
+                    if (cur && cur !== videoBeforeReload) {
+                        liveEdgeDone = correctPostReloadDrift(cur, hardReload, reloadedAt, false);
+                    }
+                } catch {}
+                if (liveEdgeDone || Date.now() - reloadedAt > 2800) {
+                    clearInterval(liveEdgeTimer);
+                }
+            }, PostReloadLiveEdgePollMs) : null;
             // Always restore muted/volume state after reload — Chrome autoplay policy can force muted.
             // Block must always run: if Twitch hasn't written LS values yet (fresh session, private mode,
             // cleared cache), the video still needs unmute after Chrome's autoplay mute on reload.
@@ -4157,27 +4236,44 @@
                         if (videos.length > 0 && videos[0].muted && !userIntendedMute) {
                             videos[0].muted = false;
                         }
-                        // Correct live drift after reload.
-                        // For hard reload with large drift (>5s), hard-seek to live edge to flush
-                        // any A/V timestamp desync from strip+BLANK_MP4+recovery activity. Drift
-                        // correction at 1.1x would take minutes to catch up 30-60s of drift.
-                        // For soft reload or small drift, use existing gradual catch-up.
-                        if (videos.length > 0 && videos[0].buffered.length > 0 && videos[0].readyState >= 3) {
-                            const liveEdge = videos[0].buffered.end(videos[0].buffered.length - 1);
-                            const drift = liveEdge - videos[0].currentTime;
-                            if (hardReload && drift > 5 && Number.isFinite(liveEdge) && liveEdge < 3600) {
-                                console.log('[AD DEBUG] Post-hard-reload seek to live — ' + drift.toFixed(1) + 's behind, jumping to live edge to flush A/V drift');
-                                videos[0].currentTime = liveEdge;
-                            } else if (drift > 2) {
-                                console.log('[AD DEBUG] Post-reload live drift correction: ' + drift.toFixed(1) + 's behind');
-                                startDriftCorrection(videos[0]);
-                            }
+                        // Correct live drift after reload (correctPostReloadDrift). Fork (68.20.3): skipped when the
+                        // early live-edge check above already acted.
+                        if (liveEdgeTimer) {
+                            clearInterval(liveEdgeTimer);
+                        }
+                        if (videos.length > 0 && !liveEdgeDone) {
+                            correctPostReloadDrift(videos[0], hardReload, reloadedAt, true);
                         }
                     } catch {}
                 }, 3000);
             }
             return;
         }
+    }
+    // Live drift after a reload. For a hard reload with large drift (>5s), hard-seek to the live edge to flush
+    // any A/V timestamp desync from strip+BLANK_MP4+recovery activity (drift correction at 1.1x would take
+    // minutes to catch up 30-60s). For a soft reload or small drift, gradual catch-up. Fork (68.20.3): also
+    // polled right after a hard reload (final = false: only the seek, so the 3000ms check still corrects a
+    // small drift); returns whether it acted or found nothing to do.
+    function correctPostReloadDrift(video, hardReload, reloadedAt, final) {
+        if (!video || video.buffered.length === 0 || video.readyState < 3) {
+            return false;
+        }
+        const liveEdge = video.buffered.end(video.buffered.length - 1);
+        const drift = liveEdge - video.currentTime;
+        if (hardReload && drift > 5 && Number.isFinite(liveEdge) && liveEdge < 3600) {
+            console.log('[AD DEBUG] Post-hard-reload seek to live — ' + drift.toFixed(1) + 's behind ' + ((Date.now() - reloadedAt) / 1000).toFixed(1) + 's after the reload, jumping to live edge to flush A/V drift');
+            video.currentTime = liveEdge;
+            return true;
+        }
+        if (!final) {
+            return false;
+        }
+        if (drift > 2) {
+            console.log('[AD DEBUG] Post-reload live drift correction: ' + drift.toFixed(1) + 's behind');
+            startDriftCorrection(video);
+        }
+        return true;
     }
     window.reloadTwitchPlayer = () => {
         doTwitchPlayerTask(false, true);

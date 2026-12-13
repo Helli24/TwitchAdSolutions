@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.21.0
+// @version      68.21.1
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,8 +47,9 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 129;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
+    const ourTwitchAdSolutionsVersion = 130;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.21.1';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
         return;
@@ -255,6 +256,8 @@
             LoggedBackupLoginSwitchThisBreak: false,
             LoggedBackupLoginKeptThisBreak: false,
             LoggedBackupLoginWonThisBreak: false,
+            BackupLoginModeAtBreakStart: false,// Fork (68.21.1): SignedInBackupMode when the break started
+            BackupLoginWonAtOnce: false,// Fork (68.21.1): set at every win of the other kind: the winning session never had ads; only then is the kind kept after the break
             LiveMarkerCleanPolls: 0,// Fork (68.19.0): consecutive marker-carrying polls counted as clean by LiveMarkerBreakEnd
             LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
             LoggedFastPictureByPictureThisBreak: false,
@@ -1784,6 +1787,7 @@
             if (!streamInfo.IsShowingAd) {
                 streamInfo.IsShowingAd = true;
                 streamInfo.AdBreakStartedAt = Date.now();
+                streamInfo.BackupLoginModeAtBreakStart = streamInfo.SignedInBackupMode;// Fork (68.21.1)
                 const podLengthMatch = textStr.match(/X-TV-TWITCH-AD-POD-LENGTH="(\d+)"/);
                 const podLength = podLengthMatch ? parseInt(podLengthMatch[1], 10) : 1;
                 // Reset early-reload state for new ad break; allow up to one early reload per ad in pod
@@ -2132,6 +2136,7 @@
             }
             let loginSwitched = false;// Fork (68.21.0, SwitchBackupLogin): the other kind of token was tried in this search
             let homeResort = null;// the current kind's last-resort playlists, restored when the other kind has ads too
+            let committedAfterOwnAds = null;// Fork (68.21.1): how long (ms) the committed clean session had carried ads before it turned clean; null = never
             for (let playerTypeIndex = startIndex; !backupM3u8; playerTypeIndex++) {
                 if (playerTypeIndex >= playerTypesToTry.length) {
                     // Fork (68.21.0): no type of this kind was clean. Try the other kind once in this search (not right
@@ -2259,6 +2264,7 @@
                                     }
                                     if (!m3u8HasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
                                         const cleanAfterAdsSince = streamInfo.BackupSessionAdSince[playerType];
+                                        committedAfterOwnAds = cleanAfterAdsSince ? Date.now() - cleanAfterAdsSince : null;
                                         if (cleanAfterAdsSince) {
                                             console.log('[AD DEBUG] Backup session (' + playerType + ') became clean after ' + Math.round((Date.now() - cleanAfterAdsSince) / 1000) + 's of ads (session ' + Math.round((Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || cleanAfterAdsSince)) / 1000) + 's old)');
                                         }
@@ -2273,7 +2279,8 @@
                                                 // stuck with low buffer and the buffer monitor unable to recover.
                                                 streamInfo.CycleRescuedThisBreak = true;
                                             } else {
-                                                console.log('[AD DEBUG] Same backup type (' + playerType + ') became clean during freeze — natural recovery');
+                                                const otherKind = streamInfo.ActiveBackupSignedOut !== null && streamInfo.ActiveBackupSignedOut !== useSignedOutBackupToken(streamInfo);// Fork (68.21.1)
+                                                console.log('[AD DEBUG] ' + (otherKind ? 'A ' + (streamInfo.ActiveBackupSignedOut ? 'signed-in' : 'signed-out') + ' ' + playerType + ' session (not the active ' + (streamInfo.ActiveBackupSignedOut ? 'signed-out' : 'signed-in') + ' one) became clean during freeze' : 'Same backup type (' + playerType + ') became clean during freeze') + ' — natural recovery');
                                             }
                                         }
                                         backupPlayerType = playerType;
@@ -2365,9 +2372,21 @@
                     streamInfo.LoggedBackupLoginKeptThisBreak = true;
                     console.log('[AD DEBUG] ' + (backToSignedIn ? 'Signed-out' : 'Signed-in') + ' backups have ads too — staying with ' + (backToSignedIn ? 'signed-in' : 'signed-out') + ' backups (SwitchBackupLogin)');
                 }
-            } else if (loginSwitched && !streamInfo.LoggedBackupLoginWonThisBreak) {
-                streamInfo.LoggedBackupLoginWonThisBreak = true;
-                console.log('[AD DEBUG] ' + (streamInfo.SignedInBackupMode ? 'Signed-in' : 'Signed-out') + ' backup (' + backupPlayerType + ') is clean where every ' + (streamInfo.SignedInBackupMode ? 'signed-out' : 'signed-in') + ' one had ads — this stream starts with ' + (streamInfo.SignedInBackupMode ? 'signed-in' : 'signed-out') + ' backups from now on (SwitchBackupLogin)');
+            } else if (loginSwitched) {
+                // Fork (68.21.1): only a session that was clean at once says that this kind suits the account. One that was
+                // clean only after its own ad (field log v129: a signed-in session opened in the break, clean after 45s of
+                // its own ad, 3s before main) serves this break, and the next break starts with the kind this one did.
+                streamInfo.BackupLoginWonAtOnce = committedAfterOwnAds === null;
+                if (!streamInfo.LoggedBackupLoginWonThisBreak) {
+                    streamInfo.LoggedBackupLoginWonThisBreak = true;
+                    const wonKind = streamInfo.SignedInBackupMode ? 'signed-in' : 'signed-out';
+                    const lostKind = streamInfo.SignedInBackupMode ? 'signed-out' : 'signed-in';
+                    if (streamInfo.BackupLoginWonAtOnce) {
+                        console.log('[AD DEBUG] ' + (streamInfo.SignedInBackupMode ? 'Signed-in' : 'Signed-out') + ' backup (' + backupPlayerType + ') is clean where every ' + lostKind + ' one had ads — this stream starts with ' + wonKind + ' backups from now on (SwitchBackupLogin)');
+                    } else {
+                        console.log('[AD DEBUG] ' + (streamInfo.SignedInBackupMode ? 'Signed-in' : 'Signed-out') + ' backup (' + backupPlayerType + ') is clean after ' + Math.round(committedAfterOwnAds / 1000) + 's of its own ad, before the ' + lostKind + ' ones — used for this break only (SwitchBackupLogin)');
+                    }
+                }
             }
             // Picture-by-picture was the last type and did not give a clean playlist: commit the last other ad-laden
             // type instead, as the loop would have done without picture-by-picture.
@@ -2509,6 +2528,7 @@
                         // from prior break) doesn't add new information.
                         if (FastAutoplayFirstTry && sourceTried >= 4) {
                             streamInfo.LastBreakUsedEscapeHatch = true;
+                            streamInfo.LoggedFastAutoplayThisBreak = true;// Fork (68.21.1): the reorder on this break's later polls is not a 'prior break' first try
                             // Full probe just ran — reset re-probe counter (we just tested Source-tier)
                             streamInfo.FastAutoplayConsecutive = 0;
                         }
@@ -2642,6 +2662,10 @@
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;
+                // Fork (68.21.1): a kind that only won after its own ad is not kept; the next break starts with the kind this one did
+                if (streamInfo.SignedInBackupMode !== streamInfo.BackupLoginModeAtBreakStart && !streamInfo.BackupLoginWonAtOnce) {
+                    switchBackupLogin(streamInfo);
+                }
                 streamInfo.ParkedBackupSessions = null;// Fork (68.21.0): the other kind's sessions had ads in this break
                 if (streamInfo.LoggedSignedInBackupAdsByType) streamInfo.LoggedSignedInBackupAdsByType.clear();
                 streamInfo.LoggedBackupLoginSwitchThisBreak = false;

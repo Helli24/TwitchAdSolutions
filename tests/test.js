@@ -1393,7 +1393,26 @@ async function backupTests(format) {
     out = await W.processM3U8(variantUrl, nativeAds(9251), realFetch);
     assertEq(info.ActiveBackupPlayerType, 'autoplay', 'both kinds ad-laden: the active autoplay is kept');
     assert(out.includes('autoplay.backup.invalid/') && !out.includes('-in.backup.invalid'), "both kinds ad-laden: the player keeps the active signed-out session's playlist");
+    // Field log v129: the signed-in autoplay session, opened in this break, is clean after its own ad before the signed-out ones
+    adTypes.delete('autoplay-in');
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(9252), realFetch);
+    assertEq(info.ActiveBackupSignedOut, false, 'late signed-in win: committed for this break');
+    assert(out.includes('autoplay-in.backup.invalid/live-'), 'late signed-in win: the player gets its segments');
+    assert(logs.some((l) => /Signed-in backup \(autoplay\) is clean after \d+s of its own ad, before the signed-out ones — used for this break only/.test(l)), 'late signed-in win: logged as this break only');
+    assert(logs.some((l) => l.includes('A signed-in autoplay session (not the active signed-out one) became clean during freeze')), '68.21.1: the recovery line names the other session');
+    assert(!logs.some((l) => l.includes('Same backup type (autoplay) became clean')), '68.21.1: not called the same backup');
     await breakEnd(info, 9260);
+    assertEq(info.SignedInBackupMode, false, 'late signed-in win: the next break starts signed out again');
+    assertEq(info.ParkedBackupSessions, null, 'late signed-in win: the signed-in sessions are dropped at break end');
+    adTypes = new Set();
+    info.LastPlayerReload = 0;
+    requestedSignedOut.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9262), realFetch);
+    assertEq(info.ActiveBackupSignedOut, true, 'late signed-in win: the next break commits a signed-out backup');
+    assert(requestedSignedOut.every((v) => v === true), 'late signed-in win: no signed-in token in the next break');
+    await breakEnd(info, 9265);
+    adTypes = new Set([...signedOutAds, ...signedOutAds.map((t) => t + '-in')]);
     info.LastPlayerReload = 0;
     logs.length = 0;
     out = await W.processM3U8(variantUrl, nativeAds(9270), realFetch);
@@ -1538,6 +1557,7 @@ async function backupTests(format) {
     logs.length = 0;
     await W.processM3U8(variantUrl, nativeAds(6004), realFetch);
     assertEq(requested.length, 6, 'sessions that carried ads for longer than BackupSessionMaxAdAgeMs get a new token');
+    assert(!logs.some((l) => l.includes('Fast-autoplay first-try')), '68.21.1: no "prior break" fast-autoplay line in the break that set it');
     assertEq(logs.filter((l) => /Backup session \(\S+\) replaced after 61s of ads/.test(l)).length, 6, '68.15.2: every replacement is logged with the ad time');
     assert(logs.some((l) => l.includes('New backup session (autoplay) after the replacement: has ads too')), "68.15.2: the new session's first playlist is logged");
     assertEq(Object.keys(info.BackupSessionReplacedAt).length, 0, 'the replacement marker is cleared by the first playlist of the new session');
@@ -2152,6 +2172,10 @@ section('vaft/version.json matches the scripts');
     assertEq(versionFile.version, (userScript.match(/^\/\/ @version\s+(\S+)/m) || [])[1], 'version.json "version" = @version');
     assertEq(versionFile.internal, Number((userScript.match(/const ourTwitchAdSolutionsVersion = (\d+);/) || [])[1]), 'version.json "internal" = ourTwitchAdSolutionsVersion (userscript)');
     assertEq(versionFile.internal, Number((ublockScript.match(/const ourTwitchAdSolutionsVersion = (\d+);/) || [])[1]), 'version.json "internal" = ourTwitchAdSolutionsVersion (uBlock)');
+    for (const [name, text] of [['userscript', userScript], ['uBlock', ublockScript]]) {
+        assertEq((text.match(/const ourTwitchAdSolutionsVersionName = '([^']+)';/) || [])[1], versionFile.version, 'version.json "version" = ourTwitchAdSolutionsVersionName (' + name + '), shown in the loading line (68.21.1)');
+        assert(text.includes("'[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading'"), 'the loading line shows both versions (' + name + ')');
+    }
 }
 section('vaft.user.js and vaft-ublock-origin.js in sync');
 const pairDifferences = findPairDifferences();

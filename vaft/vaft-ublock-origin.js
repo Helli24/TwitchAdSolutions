@@ -37,8 +37,8 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 130;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.21.1';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 131;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.21.2';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -590,6 +590,9 @@ twitch-videoad.js text/javascript
                     } else if (e.data.key == 'PauseResumePlayer') {
                         doTwitchPlayerTask(true, false);
                     } else if (e.data.key == 'ReloadPlayer') {
+                        if (e.data.endOfBreak && deferEndOfBreakReload(e.data.kind, isDocumentHidden(), !!document.pictureInPictureElement, Date.now())) {
+                            return;
+                        }
                         doTwitchPlayerTask(false, true, e.data.kind);
                     }
                 });
@@ -2622,7 +2625,7 @@ twitch-videoad.js text/javascript
                         streamInfo.LastPlayerReload = Date.now();
                         if (!streamInfo.ReloadTimestamps) streamInfo.ReloadTimestamps = [];
                         streamInfo.ReloadTimestamps.push(Date.now());
-                        postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                        postMessage({ key: 'ReloadPlayer', kind: 'early', endOfBreak: true });
                     }
                 } else {
                 // Auto-escalate cooldown: if 3+ reloads in last 5 min, triple the cooldown
@@ -2658,7 +2661,8 @@ twitch-videoad.js text/javascript
                     const reloadKind = (SoftReloadNoStrip && !hadStrippedSegments) ? 'post-ad' : 'early';
                     postMessage({
                         key: 'ReloadPlayer',
-                        kind: reloadKind
+                        kind: reloadKind,
+                        endOfBreak: true
                     });
                 } else {
                     if (tooSoonSinceLastReload) {
@@ -3892,6 +3896,44 @@ twitch-videoad.js text/javascript
     const iosSoftReload = isAppleTouchDevice && (function() {
         try { return localStorage.getItem('twitchAdSolutions_iosSoftReload') !== 'false'; } catch { return true; }
     })();
+    // Fork (68.21.2, #61): an end-of-break reload in a hidden tab left the new player paused until the tab
+    // was shown again (field log v130: hard 'early' reload in a background tab, then 20s paused, resumed only
+    // by the tab-focus handler). The stream after the break plays on without it (the worker renumbers main to
+    // continue the backup, 68.20.3), so the reload waits until the tab is visible. PiP counts as visible.
+    // A new ad break before that drops it: that break ends with its own reload.
+    // Opt-out: twitchAdSolutions_deferHiddenReload=false (main thread only).
+    const hiddenReloadState = {
+        enabled: true,
+        pendingKind: null,
+        deferredAt: 0
+    };
+    function deferEndOfBreakReload(reloadKind, hidden, pictureInPicture, now) {
+        if (!hiddenReloadState.enabled || !hidden || pictureInPicture) {
+            return false;
+        }
+        // A hard reload ('early') wins over a soft one ('post-ad') when two breaks end in the same hidden stretch
+        if (hiddenReloadState.pendingKind !== 'early') {
+            hiddenReloadState.pendingKind = reloadKind || 'early';
+        }
+        hiddenReloadState.deferredAt = now;
+        console.log('[AD DEBUG] End-of-break reload (' + (reloadKind || 'no kind') + ') postponed — the tab is hidden, and a player reloaded there stays paused; reloading when the tab is visible again. Opt-out: twitchAdSolutions_deferHiddenReload=false');
+        return true;
+    }
+    // On the tab becoming visible: the postponed reload kind to run now, or null
+    function takeDeferredEndOfBreakReload(inAdBreak, now) {
+        const reloadKind = hiddenReloadState.pendingKind;
+        if (!reloadKind) {
+            return null;
+        }
+        hiddenReloadState.pendingKind = null;
+        const ago = ((now - hiddenReloadState.deferredAt) / 1000).toFixed(0) + 's';
+        if (inAdBreak) {
+            console.log('[AD DEBUG] Postponed end-of-break reload dropped — another ad break started in the ' + ago + ' since; its end reloads the player');
+            return null;
+        }
+        console.log('[AD DEBUG] Tab visible again — running the end-of-break reload (' + reloadKind + ') postponed ' + ago + ' ago');
+        return reloadKind;
+    }
     // Reload kinds that replace the player with a new media player instance and a fresh access token
     // without asking whether it is healthy: 'worker-recovery' (its worker is not hooked), 'untracked-ads'
     // (it plays a playlist vaft does not filter; the new instance requests the master playlist again, which
@@ -4402,6 +4444,11 @@ twitch-videoad.js text/javascript
                 playerBufferState.userPauseIntent = false;
                 video.play()?.catch?.(() => {});
             }
+            // Fork (68.21.2, #61): 1s after the resume above, since doTwitchPlayerTask ignores a paused player
+            const deferredReloadKind = takeDeferredEndOfBreakReload(playerBufferState.inAdBreak, Date.now());
+            if (deferredReloadKind) {
+                setTimeout(() => doTwitchPlayerTask(false, true, deferredReloadKind), 1000);
+            }
         };
         document.addEventListener('visibilitychange', visibilityChange);
         // Hooks for preserving volume / resolution
@@ -4485,6 +4532,10 @@ twitch-videoad.js text/javascript
         if (lsLowQualityFirst === 'false') {
             LowQualityFirst = false;
             console.log('[AD DEBUG] LowQualityFirst disabled via localStorage — Source types probed before autoplay (360p)');
+        }
+        if (localStorage.getItem('twitchAdSolutions_deferHiddenReload') === 'false') {
+            hiddenReloadState.enabled = false;
+            console.log('[AD DEBUG] DeferHiddenReload disabled via localStorage — end-of-break reloads run in a hidden tab too');
         }
         if (localStorage.getItem('twitchAdSolutions_errorRecovery') === 'false') {
             playerErrorState.enabled = false;

@@ -853,17 +853,24 @@ async function mainTests(format) {
         const plays = [];
         const video = { paused: false, ended: false, play() { plays.push(1); this.paused = false; return Promise.resolve(); } };
         const store = {};
-        const ctx = format.loadMain(['isDocumentHidden', 'onContentLoaded'], {
+        const tasks = [];
+        const timers = [];
+        const logs = [];
+        const ctx = format.loadMain(['isDocumentHidden', 'hiddenReloadState', 'deferEndOfBreakReload', 'takeDeferredEndOfBreakReload', 'onContentLoaded'], {
             Document, document: doc,
+            console: { log: (m) => logs.push(String(m)) },
             getPlayerVideoElement: () => video,
-            playerBufferState: { hasStreamStarted: false, userPauseIntent: false },
+            playerBufferState: { hasStreamStarted: false, userPauseIntent: false, inAdBreak: false },
+            doTwitchPlayerTask: (...args) => tasks.push({ args, paused: video.paused }),
+            setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
             localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; } },
             maskAsNative: (fn) => fn,
             localStorageHookFailed: false
         });
         ctx.onContentLoaded();
         const fire = () => listeners.visibilitychange();
-        return { ctx, state, video, plays, fire };
+        const runTimers = () => timers.splice(0).forEach((t) => t.fn());
+        return { ctx, state, video, plays, fire, tasks, timers, runTimers, logs };
     };
     let vis = makeVisibility();
     vis.state.realHidden = true;
@@ -904,6 +911,62 @@ async function mainTests(format) {
     vis.state.realHidden = false;
     vis.fire();
     assertEq(vis.plays.length, 1, 'with a faked visibility, a video Twitch paused while hidden is still resumed');
+
+    section('end-of-break reload in a hidden tab (68.21.2, #61)');
+    // Field log v130 (#61): the hard end-of-break reload ran in a background tab and the new player stayed
+    // paused until the tab was shown again
+    vis = makeVisibility();
+    let defer = vis.ctx.deferEndOfBreakReload;
+    assertEq(defer('early', false, false, 1000), false, 'visible tab: the reload runs at once');
+    assertEq(defer('early', true, true, 1000), false, 'hidden tab with picture-in-picture: the reload runs at once');
+    assertEq(vis.ctx.hiddenReloadState.pendingKind, null, 'nothing postponed so far');
+    vis.ctx.hiddenReloadState.enabled = false;
+    assertEq(defer('early', true, false, 1000), false, 'opt-out: the reload runs in a hidden tab too');
+    vis.ctx.hiddenReloadState.enabled = true;
+    assertEq(defer('post-ad', true, false, 1000), true, 'hidden tab: the reload is postponed');
+    assert(vis.logs.some((l) => l.includes('End-of-break reload (post-ad) postponed — the tab is hidden')), 'and that is logged');
+    defer('early', true, false, 2000);
+    defer('post-ad', true, false, 3000);
+    assertEq(vis.ctx.hiddenReloadState.pendingKind, 'early', 'two breaks in one hidden stretch: the hard reload wins');
+    assertEq(vis.ctx.takeDeferredEndOfBreakReload(false, 13000), 'early', 'the postponed kind is handed out once');
+    assert(vis.logs.some((l) => l.includes('running the end-of-break reload (early) postponed 10s ago')), 'with how long it waited');
+    assertEq(vis.ctx.takeDeferredEndOfBreakReload(false, 14000), null, 'and only once');
+    defer('early', true, false, 20000);
+    assertEq(vis.ctx.takeDeferredEndOfBreakReload(true, 30000), null, 'a new ad break started meanwhile: dropped, its end reloads');
+    assertEq(vis.ctx.hiddenReloadState.pendingKind, null, 'and not kept for later');
+    assert(vis.logs.some((l) => l.includes('Postponed end-of-break reload dropped — another ad break started')), 'the drop is logged');
+    // The visibility handler: playing, tab hidden, break ends (reload postponed), Twitch pauses, tab back
+    vis = makeVisibility();
+    vis.state.realHidden = true;
+    vis.fire();
+    assertEq(vis.ctx.deferEndOfBreakReload('early', vis.ctx.isDocumentHidden(), false, Date.now()), true, 'the break ends in the hidden tab: postponed');
+    vis.video.paused = true;
+    vis.state.realHidden = false;
+    vis.fire();
+    assertEq(vis.plays.length, 1, 'on return the paused video is resumed first');
+    assertEq(vis.tasks.length, 0, 'the reload waits for the resume');
+    assertDeepEq(vis.timers.map((t) => t.ms), [1000], 'it runs 1s later');
+    vis.runTimers();
+    assertDeepEq(vis.tasks.map((t) => t.args), [[false, true, 'early']], 'then the postponed reload runs with its kind');
+    assertEq(vis.tasks[0].paused, false, 'on a playing player (a paused one ignores reload requests)');
+    vis.fire();
+    vis.runTimers();
+    assertEq(vis.tasks.length, 1, 'a second visible event does not reload again');
+    // Tab back during a new break: no reload
+    vis = makeVisibility();
+    vis.state.realHidden = true;
+    vis.fire();
+    vis.ctx.deferEndOfBreakReload('early', true, false, Date.now());
+    vis.ctx.playerBufferState.inAdBreak = true;
+    vis.state.realHidden = false;
+    vis.fire();
+    vis.runTimers();
+    assertEq(vis.tasks.length, 0, 'tab back during the next break: the postponed reload is dropped');
+    assertEq(makeVisibility().ctx.hiddenReloadState.enabled, true, 'on by default');
+    // The worker's ReloadPlayer message reaches the main thread in hookWindowWorker's listener (a Worker subclass,
+    // not loadable here): its end-of-break reloads go through deferEndOfBreakReload with the real visibility
+    const reloadBranch = /e\.data\.key == 'ReloadPlayer'\) \{([\s\S]*?)doTwitchPlayerTask\(false, true, e\.data\.kind\);/.exec(format.declarationSource('hookWindowWorker'));
+    assert(reloadBranch && /if \(e\.data\.endOfBreak && deferEndOfBreakReload\(e\.data\.kind, isDocumentHidden\(\), !!document\.pictureInPictureElement, Date\.now\(\)\)\) \{\s*return;\s*\}/.test(reloadBranch[1]), 'the worker message handler postpones a marked end-of-break reload in a hidden tab before reloading');
 
     section('Auto quality across reloads (68.18.0, from ryanbr#342)');
     const q = format.loadMain(['isFixedQualityPreference'], {});
@@ -1195,9 +1258,12 @@ async function backupTests(format) {
         return { status: 200, text: async () => mediaPlaylist(type + '.backup.invalid', 100, adTypes.has(type) ? ['Amazon|1', 'Amazon|1', 'Amazon|1'] : ['live', 'live', 'live']) };
     };
     const allSourceTypes = ['autoplay', 'site', 'popout', 'mobile_web', 'embed'];
+    const breakEndReloads = [];// every ReloadPlayer message posted while a break ends (68.21.2)
     const breakEnd = async (info, seq) => {
         for (let i = 0; i < 3 && info.IsShowingAd; i++) {
+            const before = messages.length;
             await W.processM3U8(variantUrl, nativeClean(seq + i), realFetch);
+            breakEndReloads.push(...messages.slice(before).filter((m) => m.key === 'ReloadPlayer').map((m) => ({ kind: m.kind, endOfBreak: m.endOfBreak })));
         }
     };
 
@@ -2033,7 +2099,9 @@ async function backupTests(format) {
         out = await W.processM3U8(variantUrl, mainPoll(32, 6), backupFetch);
         assertEq(info.IsShowingAd, false, 'three live-marker polls end the break');
         assertEq(seqOf(out, 'https://native.invalid/live-37.ts'), 35, 'the break-end poll is renumbered too');
-        assert(messages.some((m) => m.key === 'ReloadPlayer'), 'the end-of-break reload is requested');
+        assertDeepEq(messages.filter((m) => m.key === 'ReloadPlayer'), [{ key: 'ReloadPlayer', kind: 'early', endOfBreak: true }], 'the end-of-break reload is requested, marked as one (68.21.2)');
+        out = await W.processM3U8(variantUrl, mainPoll(32, 7), backupFetch);
+        assertEq(seqOf(out, 'https://native.invalid/live-38.ts'), 36, '68.21.2: until the player reloads (postponed in a hidden tab), main keeps the renumbering');
         W.HasTriggeredPlayerReload = true;
         out = await W.processM3U8(variantUrl, mainPoll(32, 7), backupFetch);
         assertEq(info.ReturnSequenceOffset, 0, 'the reloaded player gets main\'s own numbering');
@@ -2050,6 +2118,10 @@ async function backupTests(format) {
         W.AlignBackupSequence = true;
         await breakEnd(info, 100);
     }
+
+    section('end-of-break reloads are marked (68.21.2, #61)');
+    assert(breakEndReloads.length > 0, 'the sections above end breaks with a reload');
+    assertDeepEq(breakEndReloads.filter((m) => m.endOfBreak !== true), [], 'every end-of-break reload carries endOfBreak, so the main thread can postpone it in a hidden tab');
 
     section('site-PS4 backup (68.15.0)');
     // Since Dec 2 every web backup type can carry the preroll; site on platform ps4 was clean on prerolls
@@ -2190,6 +2262,8 @@ for (const file of ['vaft.user.js', 'vaft-ublock-origin.js']) {
     const workerOptions = switched.filter((name) => new RegExp('scope\\.' + name + '\\s*=').test(text));
     assert(workerOptions.includes('SwitchBackupLogin') && workerOptions.includes('BackupTokensSignedOut'), '[' + file + '] the localStorage switches are found');
     assertDeepEq(workerOptions.filter((name) => !text.includes(name + ' = ${' + name + '};')), [], '[' + file + '] every switched worker option is injected into the worker blob');
+    // 68.21.2 (#61), main thread only (the init block is not a function the tests can load)
+    assert(/localStorage\.getItem\('twitchAdSolutions_deferHiddenReload'\) === 'false'\) \{\s*hiddenReloadState\.enabled = false;/.test(text), '[' + file + '] twitchAdSolutions_deferHiddenReload=false turns the hidden-tab postponing off');
 }
 
 // Every script function called from a function in the worker blob must be in the blob too: the blob is a

@@ -11,6 +11,7 @@ Functions serialized via `.toString()` into the Web Worker blob CANNOT reference
 - Declare variables in `declareOptions()` (also serialized) or in the inline blob template literal
 - To pass window-scope values to the worker, inject after `declareOptions(self)`: e.g. `ReloadPlayerAfterAd = ${ReloadPlayerAfterAd};`
 - Regex hoisting or referencing outer-scope variables from these functions causes `ReferenceError`
+- A new worker function must be added to the blob template list (`${name.toString()}`), not only to this list. `npm test` checks that every function a blob function calls is in the blob ("worker blob completeness"); v68.20.0/68.20.1 shipped without it and every backup token failed
 
 ## Files
 
@@ -24,7 +25,7 @@ uBlock files have `twitch-videoad.js text/javascript` as line 1 (not valid JS â€
 
 ## Versions
 
-Bump `@version` (userscript header), `ourTwitchAdSolutionsVersion` and `vaft/version.json` together for functional changes (a test checks they match). Current: vaft 68.20.1/126, twitch-brave-fix 1.3.1/5.
+Bump `@version` (userscript header), `ourTwitchAdSolutionsVersion` and `vaft/version.json` together for functional changes (a test checks they match). Current: vaft 68.20.2/127, twitch-brave-fix 1.3.1/5.
 
 ## localStorage Config
 

@@ -90,6 +90,14 @@ function loadFormat(format) {
         hasDeclaration(name) {
             return declarations.has(name);
         },
+        // Names of every function declared directly in the IIFE body
+        functionNames() {
+            return [...declarations.entries()].filter(([, text]) => /^(async\s+)?function\b/.test(text)).map(([name]) => name);
+        },
+        // Names inserted into the worker blob as `${name.toString()}`
+        blobFunctionNames() {
+            return [...source.matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map((m) => m[1]);
+        },
         // Worker scope: declareOptions(self) + the given worker-serialized functions
         loadWorker(functionNames) {
             const context = vm.createContext({ console: { log() {}, warn() {}, error() {} }, URL });

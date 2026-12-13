@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.19.2
+// @version      68.20.0
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 124;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 125;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -142,6 +142,9 @@
         scope.WholeBreakSessionTypes = ['autoplay', 'picture-by-picture'];
         scope.AndroidBackups = true;// Fork (68.17.0, test; idea and measurement: Purple AdBlock 2.8.1, F-35, arthurbolsoni/Purple-adblock): also request 'site' and 'picture-by-picture' as Twitch's Android app ('site-android' right after autoplay, 'picture-by-picture-android' last). Opt-out: twitchAdSolutions_androidBackups=false
         scope.LiveMarkerBreakEnd = true;// Fork (68.19.0, from ryanbr 68.5.76): a poll counts as clean once Twitch's live marker follows the last ad and 4 live segments follow the held ad block, so a break ends ~20-30s sooner (its markers stay in the window that long). Opt-out: twitchAdSolutions_liveMarkerBreakEnd=false
+        scope.BackupTokensSignedOut = true;// Fork (68.20.0, from ryanbr 68.5.124/68.5.126, ryanbr#370): backup tokens without the login, integrity token and session id, with their own device id; the page's own stream stays signed in. Opt-out: twitchAdSolutions_backupTokensSignedOut=false
+        scope.SignedOutDeviceID = null;// Fork (68.20.0): random device id for signed-out backup tokens, made on first use, kept for the worker's lifetime
+        scope.SignedOutFailureLimit = 3;// Fork (68.20.0): signed-out backups without a usable playlist in a row before a stream goes back to signed-in backup tokens
         scope.CodecSwapSettleMs = 3000;// Fork (68.19.2): no early reload for this long after the codec-swap reload
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
@@ -239,6 +242,8 @@
             LoggedNoRecoveryReplayThisBreak: false,
             CodecSwapAt: 0,// Fork (68.19.2): when the HEVC/AV1 -> AVC codec-swap reload was requested; the early reload stays off for CodecSwapSettleMs after it
             LoggedEarlyReloadAfterCodecSwapThisBreak: false,
+            SignedInBackupFallback: false,// Fork (68.20.0): signed-out backups gave nothing usable; this stream's backup tokens are signed in
+            SignedOutBackupFailures: 0,// Fork (68.20.0): signed-out backups in a row without a usable playlist
             LiveMarkerCleanPolls: 0,// Fork (68.19.0): consecutive marker-carrying polls counted as clean by LiveMarkerBreakEnd
             LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
             LoggedFastPictureByPictureThisBreak: false,
@@ -461,6 +466,7 @@
                     PictureByPictureBackup = ${PictureByPictureBackup};
                     AndroidBackups = ${AndroidBackups};
                     LiveMarkerBreakEnd = ${LiveMarkerBreakEnd};
+                    BackupTokensSignedOut = ${BackupTokensSignedOut};
                     KeepBackupSessions = ${KeepBackupSessions};
                     WarmBackup = ${WarmBackup};
                     SitePs4Backup = ${SitePs4Backup};
@@ -1530,7 +1536,8 @@
         try {
             let encodings = streamInfo.BackupEncodingsM3U8Cache[type];
             if (!encodings) {
-                const tokenResponse = await getAccessToken(streamInfo.ChannelName, type);
+                const warmSignedOut = useSignedOutBackupToken(streamInfo);
+                const tokenResponse = await getAccessToken(streamInfo.ChannelName, type, warmSignedOut);
                 if (tokenResponse.status !== 200) {
                     console.log('[AD DEBUG] Warm backup: access token HTTP ' + tokenResponse.status);
                     return;
@@ -1544,6 +1551,7 @@
                 const usherUrl = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                 usherUrl.searchParams.set('sig', spat.signature);
                 usherUrl.searchParams.set('token', spat.value);
+                applyBackupPlaySession(usherUrl, warmSignedOut);
                 const usherResponse = await realFetch(usherUrl.href);
                 if (usherResponse.status !== 200) {
                     console.log('[AD DEBUG] Warm backup: usher HTTP ' + usherResponse.status);
@@ -2062,7 +2070,8 @@
                         isFreshM3u8 = true;
                         backupColdTokenFetches++;
                         try {
-                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
+                            const backupSignedOut = useSignedOutBackupToken(streamInfo);
+                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType, backupSignedOut);
                             if (accessTokenResponse.status === 200) {
                                 const accessToken = await accessTokenResponse.json();
                                 // Twitch returns streamPlaybackAccessToken in two observed shapes:
@@ -2079,11 +2088,15 @@
                                         streamInfo.LoggedTokenFailureStreak = true;
                                         console.log('[AD DEBUG] Token fetch failed ' + streamInfo.ConsecutiveTokenFetchFailures + ' times consecutively across player types — possible Twitch detection / integrity rotation / rate limiting');
                                     }
+                                    if (backupSignedOut && noteSignedOutBackupResult(streamInfo, false, 'no token for ' + realPlayerType)) {
+                                        streamInfo.FailedBackupPlayerTypes.delete(realPlayerType);
+                                    }
                                     continue;
                                 }
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                                 urlInfo.searchParams.set('sig', spat.signature);
                                 urlInfo.searchParams.set('token', spat.value);
+                                applyBackupPlaySession(urlInfo, backupSignedOut);
                                 // A platform-suffixed candidate also sets the usher player_type (twizen measured the pair)
                                 if (parseBackupCandidate(realPlayerType).hasPlatformSuffix) {
                                     urlInfo.searchParams.set('player_type', parseBackupCandidate(realPlayerType).playerType);
@@ -2097,7 +2110,10 @@
                                     streamInfo.ConsecutiveTokenFetchFailures = 0;
                                     streamInfo.LoggedTokenFailureStreak = false;
                                 } else {
-                                    console.log('[AD DEBUG] Usher HTTP ' + encodingsM3u8Response.status + ' for ' + realPlayerType);
+                                    console.log('[AD DEBUG] Usher HTTP ' + encodingsM3u8Response.status + ' for ' + realPlayerType + (backupSignedOut ? ' (signed-out token)' : ''));
+                                    if (backupSignedOut && encodingsM3u8Response.status >= 400 && encodingsM3u8Response.status < 500) {
+                                        noteSignedOutBackupResult(streamInfo, false, 'usher HTTP ' + encodingsM3u8Response.status + ' for ' + realPlayerType);
+                                    }
                                 }
                             } else {
                                 let errorBody = '';
@@ -2126,6 +2142,9 @@
                             const streamM3u8Response = await realFetch(streamM3u8Url);
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = await streamM3u8Response.text();
+                                if (isFreshM3u8 && noteSignedOutBackupResult(streamInfo, !!m3u8Text && m3u8Text.includes('#EXTINF'), 'no segments in the ' + realPlayerType + ' playlist')) {
+                                    break;
+                                }
                                 if (m3u8Text) {
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
@@ -2338,7 +2357,7 @@
                     if (!backupHasAds && ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && backupPlayerType !== 'picture-by-picture' && !parseBackupCandidate(backupPlayerType).hasPlatformSuffix) || sourceQualityTypes.includes(backupPlayerType))) {
                         streamInfo.PinnedBackupPlayerType = backupPlayerType;
                     }
-                    console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}`);
+                    console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}${useSignedOutBackupToken(streamInfo) ? ', signed-out token' : (BackupTokensSignedOut ? ', signed-in token (signed-out fallback)' : '')}`);
                     if (streamInfo.EscapeHatchFired) {
                         const qualityTier = (backupPlayerType === 'autoplay' || backupPlayerType.startsWith('picture-by-picture')) ? '360p' : 'Source';
                         console.log('[AD DEBUG] Post-escape backup: ' + backupPlayerType + ' (' + qualityTier + ') — recovered from sticky-path freeze');
@@ -2688,7 +2707,47 @@
         }
         return { playerType: playerType, platform: platform, hasPlatformSuffix: playerType !== raw };
     }
-    function getAccessToken(channelName, candidate) {
+    // Fork (68.20.0, from ryanbr 68.5.124/68.5.126, ryanbr#370; fallback from xBandaku 68.5.56, #90, and TTV-AB 34-36):
+    // backup tokens go out signed out unless that failed for this stream
+    function useSignedOutBackupToken(streamInfo) {
+        return BackupTokensSignedOut === true && !(streamInfo && streamInfo.SignedInBackupFallback);
+    }
+    // Fork (68.20.0, idea: TTV-AB 36.0.0): a signed-out backup gets its own playback session instead of the page's play_session_id
+    function applyBackupPlaySession(urlInfo, signedOut) {
+        if (!signedOut) {
+            return urlInfo;
+        }
+        let sessionId = '';
+        const hex = '0123456789abcdef';
+        for (let i = 0; i < 32; i++) {
+            sessionId += hex.charAt(Math.floor(Math.random() * hex.length));
+        }
+        urlInfo.searchParams.set('play_session_id', sessionId);
+        return urlInfo;
+    }
+    // Fork (68.20.0): counts signed-out backups that gave nothing usable (no token, usher 4xx, a media playlist without segments).
+    // After SignedOutFailureLimit in a row the stream goes back to signed-in backup tokens (subscriber-only channels, #90).
+    // Returns true when this failure switched the stream to signed-in tokens.
+    function noteSignedOutBackupResult(streamInfo, usable, reason) {
+        if (!useSignedOutBackupToken(streamInfo)) {
+            return false;
+        }
+        if (usable) {
+            streamInfo.SignedOutBackupFailures = 0;
+            return false;
+        }
+        streamInfo.SignedOutBackupFailures = (streamInfo.SignedOutBackupFailures || 0) + 1;
+        if (streamInfo.SignedOutBackupFailures < SignedOutFailureLimit) {
+            return false;
+        }
+        streamInfo.SignedInBackupFallback = true;
+        streamInfo.BackupEncodingsM3U8Cache = [];
+        streamInfo.BackupSessionStartedAt = {};
+        streamInfo.BackupSessionAdSince = {};
+        console.log('[AD DEBUG] Signed-out backups gave nothing usable ' + streamInfo.SignedOutBackupFailures + ' times in a row (last: ' + reason + ') — backup tokens are requested signed in for this stream');
+        return true;
+    }
+    function getAccessToken(channelName, candidate, signedOut) {
         const parsed = parseBackupCandidate(candidate);
         const playerType = parsed.playerType;
         const body = {
@@ -2708,10 +2767,10 @@
                 }
             }
         };
-        return gqlRequest(body);
+        return gqlRequest(body, signedOut === true);
     }
     // Send a GQL request to Twitch via the main thread (workers can't make credentialed requests)
-    function gqlRequest(body) {
+    function gqlRequest(body, signedOut) {
         if (!GQLDeviceID) {
             GQLDeviceID = '';
             const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -2728,6 +2787,23 @@
             ...(ClientVersion && {'Client-Version': ClientVersion}),
             ...(ClientSession && {'Client-Session-Id': ClientSession})
         };
+        if (signedOut) {
+            // Fork (68.20.0, from ryanbr 68.5.124): what a signed-out viewer sends. No login, no integrity token, no
+            // Client-Session-Id (the signed-in page's session), and a separate random device id. The request goes out
+            // without cookies (cross-origin, default credentials), so dropping the headers is enough.
+            if (!SignedOutDeviceID) {
+                SignedOutDeviceID = '';
+                const sChars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+                for (let i = 0; i < 32; i++) {
+                    SignedOutDeviceID += sChars.charAt(Math.floor(Math.random() * sChars.length));
+                }
+            }
+            headers = {
+                'Client-ID': ClientID,
+                'X-Device-Id': SignedOutDeviceID,
+                ...(ClientVersion && {'Client-Version': ClientVersion})
+            };
+        }
         return new Promise((resolve, reject) => {
             const requestId = Math.random().toString(36).substring(2, 15);
             const fetchRequest = {
@@ -4372,6 +4448,10 @@
         if (localStorage.getItem('twitchAdSolutions_keepBackupSessions') === 'false') {
             KeepBackupSessions = false;
             console.log('[AD DEBUG] KeepBackupSessions disabled via localStorage — an ad-laden backup gets a new access token on every poll');
+        }
+        if (localStorage.getItem('twitchAdSolutions_backupTokensSignedOut') === 'false') {
+            BackupTokensSignedOut = false;
+            console.log('[AD DEBUG] Signed-out backup tokens disabled via localStorage — backup streams are requested with your login, session and device headers');
         }
         if (localStorage.getItem('twitchAdSolutions_liveMarkerBreakEnd') === 'false') {
             LiveMarkerBreakEnd = false;

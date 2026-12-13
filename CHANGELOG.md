@@ -1,3 +1,12 @@
+## v68.20.0 (2026-12-13)
+
+### Changed
+- **Backup streams are requested signed out** (`backupTokensSignedOut`, default on) — ported from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) 68.5.124/68.5.126 (ryanbr/TwitchAdSolutions#370). Since early December many signed-in viewers got ads on every backup stream (#36), which matches Twitch deciding ads per account: every backup token went out with the viewer's login. The backup token requests now go out as a signed-out viewer's would: no `Authorization`, `Client-Integrity` or `Client-Session-Id`, and a separate random device id (kept for the worker's lifetime). ryanbr measured a clean full-quality backup at once on both breaks of a signed-in test with it on, and ads on every backup without it. Your own stream and the ad-tracking requests stay signed in. Each signed-out backup also gets its own `play_session_id` on the usher request instead of the page's (idea: [GosuDRM/TTV-AB](https://github.com/GosuDRM/TTV-AB) 36.0.0). The `Blocking ads (…)` line ends `, signed-out token`. Opt-out: `twitchAdSolutions_backupTokensSignedOut=false`. Twitch can still link the requests by IP, and a signed-in page asking for signed-out streams might stand out (ryanbr/TwitchAdSolutions#338).
+- **Signed-in fallback** — idea from [xBandaku/TwitchAdSolutions](https://github.com/xBandaku/TwitchAdSolutions) 68.5.56 (xBandaku/TwitchAdSolutions#90) and TTV-AB 34.0.0: when signed-out backups give nothing usable three times in a row (no token, usher HTTP 4xx, a media playlist without segments; e.g. subscriber-only channels), that stream's backup tokens go back to signed in, logged once as `Signed-out backups gave nothing usable … — backup tokens are requested signed in for this stream`. Timeouts and server errors do not count. A new stream starts signed out again.
+
+### Tests
+- 995 checks: the headers of signed-in and signed-out token requests, the separate device id, the backup's own `play_session_id`, the fallback count (reset by a usable backup, the third failure in a row switches, logged once), and the real `processM3U8` requesting signed-out tokens and switching to signed-in ones after three usher 403s in the same search. Each change was checked by reverting it.
+
 ## v68.19.2 (2026-12-09)
 
 ### Fixed

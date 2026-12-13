@@ -58,7 +58,7 @@ function workerTests(format) {
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
         'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
+        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
 
@@ -1137,7 +1137,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -1171,13 +1171,15 @@ async function backupTests(format) {
     const nativeClean = (seq) => mediaPlaylist('native.invalid', seq, ['live', 'live', 'live']);
     let adTypes = new Set();
     let failingTokenTypes = new Set();
+    let markSignedIn = false;// 68.21.0: signed-in backups are served from '<type>-in' hosts
+    let failingUsherTokens = new Set();// 68.21.0: usher answers 404 for these token values
     const requested = [];
     const requestedSignedOut = [];
     W.getAccessToken = async (channel, playerType, signedOut) => {
         requested.push(playerType);
         requestedSignedOut.push(signedOut);
         if (failingTokenTypes.has(playerType)) return { status: 500, text: async () => 'error' };
-        return { status: 200, json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: playerType } } }) };
+        return { status: 200, json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: playerType + (markSignedIn && !signedOut ? '-in' : '') } } }) };
     };
     const usherRequests = [];
     const realFetch = async (url) => {
@@ -1185,6 +1187,7 @@ async function backupTests(format) {
         if (parsed.hostname === 'usher.ttvnw.net') {
             usherRequests.push(parsed);
             const type = parsed.searchParams.get('token');
+            if (failingUsherTokens.has(type)) return { status: 404, text: async () => '' };
             return { status: 200, text: async () => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=630000,RESOLUTION=640x360,CODECS="avc1.4D401E,mp4a.40.2",FRAME-RATE=30.000\nhttps://' + type + '.backup.invalid/360p.m3u8' };
         }
         const host = parsed.hostname.split('.')[0];
@@ -1199,6 +1202,7 @@ async function backupTests(format) {
     };
 
     W.AndroidBackups = false;// the sections before 68.17.0 describe the order without the Android types; tested in their own section
+    W.SwitchBackupLogin = false;// the sections before 68.21.0 describe one kind of backup token; tested in their own section
     section('picture-by-picture backup (68.12.2)');
     // Autoplay clean (the usual case): picture-by-picture is never requested
     let info = newTrackedStream();
@@ -1273,6 +1277,167 @@ async function backupTests(format) {
     await breakEnd(info, 4010);
     info = newTrackedStream();
     assertEq(info.SignedInBackupFallback, false, 'a new stream starts signed out again');
+
+    section('signed-in backups when every signed-out one has ads (68.21.0, SwitchBackupLogin)');
+    const swapInfo68210 = W.createStreamInfo('chan', '', '');
+    const outCaches = [swapInfo68210.BackupEncodingsM3U8Cache, swapInfo68210.BackupSessionStartedAt, swapInfo68210.BackupSessionAdSince, swapInfo68210.BackupSessionReplacedAt];
+    swapInfo68210.BackupSessionAdSince.autoplay = 1;
+    assertEq(W.switchBackupLogin(swapInfo68210), true, 'switchBackupLogin: signed out -> signed in');
+    const inCaches = [swapInfo68210.BackupEncodingsM3U8Cache, swapInfo68210.BackupSessionStartedAt, swapInfo68210.BackupSessionAdSince, swapInfo68210.BackupSessionReplacedAt];
+    assert(inCaches.every((c, i) => c !== outCaches[i] && Object.keys(c).length === 0), 'switchBackupLogin: the signed-in kind starts with its own empty session caches');
+    swapInfo68210.BackupSessionAdSince.autoplay = 2;
+    assertEq(W.switchBackupLogin(swapInfo68210), false, 'switchBackupLogin: signed in -> signed out');
+    assert([swapInfo68210.BackupEncodingsM3U8Cache, swapInfo68210.BackupSessionStartedAt, swapInfo68210.BackupSessionAdSince, swapInfo68210.BackupSessionReplacedAt].every((c, i) => c === outCaches[i]), 'switchBackupLogin: the signed-out sessions come back');
+    assertEq(swapInfo68210.BackupSessionAdSince.autoplay, 1, 'switchBackupLogin: each kind keeps its own ad times');
+    W.switchBackupLogin(swapInfo68210);
+    assertEq(swapInfo68210.BackupSessionAdSince.autoplay, 2, 'switchBackupLogin: and the signed-in ones too');
+    // Field log 13.12. (v128, Firefox + uBlock Origin): signed-out autoplay was clean on the first poll and had its own ad
+    // on the next, every signed-out type too, the picture stood ~50s; with signed-in backup tokens autoplay stayed clean.
+    W.SwitchBackupLogin = true;
+    markSignedIn = true;
+    const signedOutAds = ['autoplay', 'site', 'popout', 'mobile_web', 'embed', 'picture-by-picture'];
+    info = newTrackedStream();
+    adTypes = new Set();
+    requestedSignedOut.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(9000), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'poll 1: the signed-out autoplay is clean and committed');
+    assertEq(info.ActiveBackupSignedOut, true, 'poll 1: the active backup is signed out');
+    assertDeepEq(requestedSignedOut, [true], 'poll 1: only the signed-out token is requested');
+    // Poll 2: the signed-out autoplay session gets its own ad, so does every new signed-out session
+    adTypes = new Set(signedOutAds);
+    requested.length = 0;
+    requestedSignedOut.length = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(9001), realFetch);
+    assertEq(info.SignedInBackupMode, true, 'poll 2: a clean signed-in backup makes the stream start signed in');
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'poll 2: the signed-in autoplay is committed');
+    assertEq(info.ActiveBackupSignedOut, false, 'poll 2: the active backup is signed in');
+    assert(out.includes('autoplay-in.backup.invalid/live-'), 'poll 2: the player gets the signed-in autoplay segments');
+    assertEq(requestedSignedOut[requestedSignedOut.length - 1], false, 'poll 2: the last token is signed in');
+    assertEq(requested.filter((t, i) => requestedSignedOut[i] === false).length, 1, 'poll 2: one signed-in token (autoplay is clean at once)');
+    assert(logs.some((l) => l.includes('No clean signed-out backup — trying signed-in backups in the same search')), 'poll 2: the switch is logged');
+    assert(logs.some((l) => l.includes('Signed-in backup (autoplay) is clean where every signed-out one had ads')), 'poll 2: the win is logged');
+    assert(logs.some((l) => /Blocking midroll ads \(autoplay\).*signed-in token \(signed-out backups had ads\)/.test(l)), 'poll 2: a change of kind under the same type is a new backup (Blocking line)');
+    assert(logs.some((l) => l.includes('Switch diag — backup (autoplay)')), 'poll 2: the new session is aligned again (switch diagnostic)');
+    assertEq(info.AllBackupsAdLaden, false, 'poll 2: not every backup carries ads');
+    assert(info.ParkedBackupSessions && info.ParkedBackupSessions.encodings.autoplay, 'poll 2: the signed-out sessions are parked');
+    await breakEnd(info, 9010);
+    assertEq(info.ParkedBackupSessions, null, 'break end drops the parked sessions');
+    assertEq(info.SignedInBackupMode, true, 'break end keeps the stream signed in');
+    // Next break: signed in from the start, no signed-out request
+    info.LastPlayerReload = 0;
+    requestedSignedOut.length = 0;
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9100), realFetch);
+    assert(requestedSignedOut.every((v) => v === false), 'next break: no signed-out token');
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'next break: the signed-in autoplay is committed');
+    assertEq(info.ActiveBackupSignedOut, false, 'next break: from the signed-in session');
+    assert(!logs.some((l) => l.includes('SwitchBackupLogin')), 'next break: no switch');
+    await breakEnd(info, 9110);
+    // Later the signed-in backups carry ads and a signed-out one is clean: back to signed out (and logged again)
+    info.LastPlayerReload = 0;
+    adTypes = new Set(signedOutAds.map((t) => t + '-in'));
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(9150), realFetch);
+    assertEq(info.SignedInBackupMode, false, 'signed-in backups with ads, a clean signed-out one: the stream goes back to signed out');
+    assertEq(info.ActiveBackupSignedOut, true, 'the signed-out backup is committed');
+    assert(out.includes('autoplay.backup.invalid/live-'), 'the player gets the signed-out autoplay segments');
+    assert(logs.some((l) => l.includes('No clean signed-in backup — trying signed-out backups')), 'the switch back is logged');
+    assert(logs.some((l) => l.includes('Signed-out backup (autoplay) is clean where every signed-in one had ads')), 'the win is logged in the next break too');
+    await breakEnd(info, 9160);
+    // Signed in again, with only some signed-in types ad-laden: the contamination reorder sees them
+    info.LastPlayerReload = 0;
+    W.switchBackupLogin(info);
+    adTypes = new Set(['autoplay-in', 'site-in']);
+    await W.processM3U8(variantUrl, nativeAds(9170), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'popout', 'signed in: the first clean signed-in type is committed');
+    assert(info.LoggedBackupAdsByType.has('autoplay') && info.LoggedBackupAdsByType.has('site'), 'signed-in types with ads count for the contamination reorder');
+    await breakEnd(info, 9180);
+    // Both kinds carry ads (accounts where Twitch puts the ad on every signed-in stream): stay with the first kind,
+    // and keep the active backup's own playlist as the last resort
+    info = newTrackedStream();
+    info.LastPlayerReload = 0;
+    adTypes = new Set([...signedOutAds, ...signedOutAds.map((t) => t + '-in')]);
+    requested.length = 0;
+    requestedSignedOut.length = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(9200), realFetch);
+    assertEq(info.SignedInBackupMode, false, 'both kinds ad-laden: the stream stays signed out');
+    assertEq(info.ActiveBackupSignedOut, true, 'both kinds ad-laden: the committed last resort is signed out');
+    assert(!out.includes('-in.backup.invalid'), 'both kinds ad-laden: the player gets no signed-in playlist');
+    assertEq(info.AllBackupsAdLaden, true, 'both kinds ad-laden: the break is marked');
+    assert(logs.some((l) => l.includes('Signed-in backups have ads too — staying with signed-out backups')), 'both kinds ad-laden: logged');
+    assert(logs.some((l) => l.includes('Backup stream (autoplay, signed in) also has ads')), 'signed-in backups with ads are logged on their own');
+    const firstActive = info.ActiveBackupPlayerType;
+    requested.length = 0;
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9201), realFetch);
+    assertEq(requested.length, 0, 'poll 2: both kinds keep their ad-laden sessions, no new token');
+    assertEq(info.ActiveBackupPlayerType, firstActive, 'poll 2: the active backup stays');
+    assert(!logs.some((l) => l.includes('Switch diag')), 'poll 2: no backup switch');
+    assert(!logs.some((l) => l.includes('SwitchBackupLogin') || l.includes('also has ads')), 'poll 2: the switch and the ad-laden types are logged once per break');
+    // A signed-in session turns clean later in the break: it is taken
+    adTypes.delete('embed-in');
+    adTypes.delete('autoplay-in');
+    out = await W.processM3U8(variantUrl, nativeAds(9202), realFetch);
+    assertEq(info.SignedInBackupMode, true, 'a kept signed-in session turning clean is taken');
+    assert(out.includes('-in.backup.invalid/live-'), 'the player gets its segments');
+    await breakEnd(info, 9210);
+    // A clean signed-out autoplay is active, then both kinds carry ads: the player keeps getting the signed-out session
+    info = newTrackedStream();
+    info.LastPlayerReload = 0;
+    adTypes = new Set();
+    await W.processM3U8(variantUrl, nativeAds(9250), realFetch);
+    assertEq(info.ActiveBackupSignedOut, true, 'active: a clean signed-out autoplay');
+    adTypes = new Set([...signedOutAds, ...signedOutAds.map((t) => t + '-in')]);
+    out = await W.processM3U8(variantUrl, nativeAds(9251), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'both kinds ad-laden: the active autoplay is kept');
+    assert(out.includes('autoplay.backup.invalid/') && !out.includes('-in.backup.invalid'), "both kinds ad-laden: the player keeps the active signed-out session's playlist");
+    await breakEnd(info, 9260);
+    info.LastPlayerReload = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(9270), realFetch);
+    assert(logs.some((l) => l.includes('No clean signed-out backup — trying signed-in')) && logs.some((l) => l.includes('Signed-in backups have ads too')), 'next break: the switch is logged again');
+    assert(logs.some((l) => l.includes('Backup stream (autoplay, signed in) also has ads')), 'next break: ad-laden signed-in types are logged again');
+    assertEq(info.ActiveBackupSignedOut, true, 'next break: the new backup is signed out');
+    await breakEnd(info, 9280);
+    // The other kind's last ad-laden type differs (its embed gave nothing): the last resort is the first kind's own type
+    info = newTrackedStream();
+    info.LastPlayerReload = 0;
+    adTypes = new Set([...signedOutAds, ...signedOutAds.map((t) => t + '-in')]);
+    failingUsherTokens = new Set(['embed-in']);
+    out = await W.processM3U8(variantUrl, nativeAds(9290), realFetch);
+    failingUsherTokens = new Set();
+    assertEq(info.ActiveBackupPlayerType, 'embed', 'both kinds ad-laden: the last resort keeps the signed-out type name with its playlist');
+    await breakEnd(info, 9295);
+    // Right after a reload (few requests) the other kind is not tried
+    info = newTrackedStream();
+    adTypes = new Set([...signedOutAds]);
+    info.ActiveBackupPlayerType = 'embed';
+    info.LastPlayerReload = Date.now();
+    requestedSignedOut.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9300), realFetch);
+    assert(requestedSignedOut.every((v) => v === true), 'post-reload minimal requests: no signed-in token');
+    assertEq(info.SignedInBackupMode, false, 'post-reload minimal requests: no switch');
+    info.LastPlayerReload = 0;
+    await breakEnd(info, 9310);
+    // Opt-out, and the signed-out tokens off: no switch
+    for (const [flag, value] of [['SwitchBackupLogin', false], ['BackupTokensSignedOut', false]]) {
+        W[flag] = value;
+        info = newTrackedStream();
+        info.LastPlayerReload = 0;
+        adTypes = new Set([...signedOutAds, ...signedOutAds.map((t) => t + '-in')]);
+        requested.length = 0;
+        requestedSignedOut.length = 0;
+        await W.processM3U8(variantUrl, nativeAds(9400), realFetch);
+        assertEq(new Set(requestedSignedOut).size, 1, flag + '=' + value + ': one kind of token only');
+        assertEq(new Set(requested).size, requested.length, flag + '=' + value + ': every type is requested once (no second search)');
+        assertEq(info.SignedInBackupMode, false, flag + '=' + value + ': no switch');
+        W[flag] = !value;
+        await breakEnd(info, 9410);
+    }
+    markSignedIn = false;
+    W.SwitchBackupLogin = false;
 
     section('picture-by-picture fast path (68.16.2)');
     // Field log #36 (v117): every other type ad-laden, picture-by-picture clean, found after 6.6s / 7 tokens
@@ -1991,6 +2156,17 @@ section('vaft/version.json matches the scripts');
 section('vaft.user.js and vaft-ublock-origin.js in sync');
 const pairDifferences = findPairDifferences();
 assertDeepEq(pairDifferences, [], 'no code differences between the two formats');
+
+// A worker option switched by localStorage on the main thread must be passed into the worker blob, or the switch
+// only changes the main thread's copy (68.21.0).
+section('localStorage options reach the worker (68.21.0)');
+for (const file of ['vaft.user.js', 'vaft-ublock-origin.js']) {
+    const text = require('fs').readFileSync(require('path').join(__dirname, '..', 'vaft', file), 'utf8');
+    const switched = [...text.matchAll(/localStorage\.getItem\('twitchAdSolutions_\w+'\)\s*===\s*'(?:true|false)'\)\s*\{\s*(\w+)\s*=/g)].map((m) => m[1]);
+    const workerOptions = switched.filter((name) => new RegExp('scope\\.' + name + '\\s*=').test(text));
+    assert(workerOptions.includes('SwitchBackupLogin') && workerOptions.includes('BackupTokensSignedOut'), '[' + file + '] the localStorage switches are found');
+    assertDeepEq(workerOptions.filter((name) => !text.includes(name + ' = ${' + name + '};')), [], '[' + file + '] every switched worker option is injected into the worker blob');
+}
 
 // Every script function called from a function in the worker blob must be in the blob too: the blob is a
 // separate script, so a missing one throws ReferenceError there (v68.20.0/68.20.1: every backup token failed).

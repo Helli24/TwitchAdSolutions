@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.20.3
+// @version      68.21.0
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 128;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 129;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -144,6 +144,7 @@
         scope.AndroidBackups = true;// Fork (68.17.0, test; idea and measurement: Purple AdBlock 2.8.1, F-35, arthurbolsoni/Purple-adblock): also request 'site' and 'picture-by-picture' as Twitch's Android app ('site-android' right after autoplay, 'picture-by-picture-android' last). Opt-out: twitchAdSolutions_androidBackups=false
         scope.LiveMarkerBreakEnd = true;// Fork (68.19.0, from ryanbr 68.5.76): a poll counts as clean once Twitch's live marker follows the last ad and 4 live segments follow the held ad block, so a break ends ~20-30s sooner (its markers stay in the window that long). Opt-out: twitchAdSolutions_liveMarkerBreakEnd=false
         scope.BackupTokensSignedOut = true;// Fork (68.20.0, from ryanbr 68.5.124/68.5.126, ryanbr#370): backup tokens without the login, integrity token and session id, with their own device id; the page's own stream stays signed in. Opt-out: twitchAdSolutions_backupTokensSignedOut=false
+        scope.SwitchBackupLogin = true;// Fork (68.21.0, idea: TTV-AB 35.0.0, GosuDRM/TTV-AB): when every backup of the stream's current kind (signed out / signed in) carries ads, the same search tries the other kind; a clean one becomes the stream's first choice. Field log 13.12. (v128): on one account every signed-out backup got its own ad while signed-in ones were clean. Opt-out: twitchAdSolutions_switchBackupLogin=false
         scope.SignedOutDeviceID = null;// Fork (68.20.0): random device id for signed-out backup tokens, made on first use, kept for the worker's lifetime
         scope.SignedOutFailureLimit = 3;// Fork (68.20.0): signed-out backups without a usable playlist in a row before a stream goes back to signed-in backup tokens
         scope.BackupLiveMarkerMinLive = 2;// Fork (68.20.1, as ryanbr 68.5.118): live segments behind a backup's held ad block before LiveMarkerBreakEnd counts the backup as ad-free
@@ -247,6 +248,13 @@
             LoggedEarlyReloadAfterCodecSwapThisBreak: false,
             SignedInBackupFallback: false,// Fork (68.20.0): signed-out backups gave nothing usable; this stream's backup tokens are signed in
             SignedOutBackupFailures: 0,// Fork (68.20.0): signed-out backups in a row without a usable playlist
+            SignedInBackupMode: false,// Fork (68.21.0, SwitchBackupLogin): signed-in backups were clean where signed-out ones had ads; this stream's backups start signed in
+            ParkedBackupSessions: null,// Fork (68.21.0): the other kind's backup sessions ({ encodings, startedAt, adSince, replacedAt }) while this kind is probed; dropped at break end
+            ActiveBackupSignedOut: null,// Fork (68.21.0): whether the active backup's token was signed out (a switch of kind under the same type name is a new session)
+            LoggedSignedInBackupAdsByType: null,// Fork (68.21.0): 'also has ads' dedup for signed-in backups after a switch of kind
+            LoggedBackupLoginSwitchThisBreak: false,
+            LoggedBackupLoginKeptThisBreak: false,
+            LoggedBackupLoginWonThisBreak: false,
             LiveMarkerCleanPolls: 0,// Fork (68.19.0): consecutive marker-carrying polls counted as clean by LiveMarkerBreakEnd
             LastBreakPictureByPictureWon: false,// Fork (68.16.2): picture-by-picture was the clean backup of the last break with a clean commit; it is probed right after autoplay
             LoggedFastPictureByPictureThisBreak: false,
@@ -445,6 +453,8 @@
                     ${getHeldAdSegmentUrls.toString()}
                     ${backupPlaylistHasAds.toString()}
                     ${useSignedOutBackupToken.toString()}
+                    ${mayTryOtherBackupLogin.toString()}
+                    ${switchBackupLogin.toString()}
                     ${applyBackupPlaySession.toString()}
                     ${noteSignedOutBackupResult.toString()}
                     ${getStreamUrlForResolution.toString()}
@@ -478,6 +488,7 @@
                     AndroidBackups = ${AndroidBackups};
                     LiveMarkerBreakEnd = ${LiveMarkerBreakEnd};
                     BackupTokensSignedOut = ${BackupTokensSignedOut};
+                    SwitchBackupLogin = ${SwitchBackupLogin};
                     KeepBackupSessions = ${KeepBackupSessions};
                     WarmBackup = ${WarmBackup};
                     SitePs4Backup = ${SitePs4Backup};
@@ -2119,7 +2130,25 @@
                     startIndex = 0;
                 }
             }
-            for (let playerTypeIndex = startIndex; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
+            let loginSwitched = false;// Fork (68.21.0, SwitchBackupLogin): the other kind of token was tried in this search
+            let homeResort = null;// the current kind's last-resort playlists, restored when the other kind has ads too
+            for (let playerTypeIndex = startIndex; !backupM3u8; playerTypeIndex++) {
+                if (playerTypeIndex >= playerTypesToTry.length) {
+                    // Fork (68.21.0): no type of this kind was clean. Try the other kind once in this search (not right
+                    // after a reload, which wants few requests). Field log 13.12. (v128): signed-out autoplay was clean on the
+                    // first poll and had its own ad on the next, every signed-out type too, while signed-in ones were clean.
+                    if (loginSwitched || isDoingMinimalRequests || !mayTryOtherBackupLogin(streamInfo)) {
+                        break;
+                    }
+                    homeResort = { type: lastResortPlayerType, m3u8: lastResortM3u8, active: activeResortM3u8 };
+                    const nowSignedIn = switchBackupLogin(streamInfo);
+                    loginSwitched = true;
+                    if (!streamInfo.LoggedBackupLoginSwitchThisBreak) {
+                        streamInfo.LoggedBackupLoginSwitchThisBreak = true;
+                        console.log('[AD DEBUG] No clean ' + (nowSignedIn ? 'signed-out' : 'signed-in') + ' backup — trying ' + (nowSignedIn ? 'signed-in' : 'signed-out') + ' backups in the same search (SwitchBackupLogin)');
+                    }
+                    playerTypeIndex = startIndex;
+                }
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
@@ -2261,7 +2290,15 @@
                                             console.log('[AD DEBUG] Warm backup did not help (yet) — the autoplay session started ' + Math.round((streamInfo.AdBreakStartedAt - warmStartedAt) / 1000) + 's before this break carries ads too');
                                         }
                                         if (!streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType = new Set();
-                                        if (!streamInfo.LoggedBackupAdsByType.has(playerType)) {
+                                        if (streamInfo.SignedInBackupMode) {
+                                            // Fork (68.21.0): signed-in backups after a switch of kind are logged on their own
+                                            streamInfo.LoggedBackupAdsByType.add(playerType);
+                                            if (!streamInfo.LoggedSignedInBackupAdsByType) streamInfo.LoggedSignedInBackupAdsByType = new Set();
+                                            if (!streamInfo.LoggedSignedInBackupAdsByType.has(playerType)) {
+                                                streamInfo.LoggedSignedInBackupAdsByType.add(playerType);
+                                                console.log('[AD DEBUG] Backup stream (' + playerType + ', signed in) also has ads');
+                                            }
+                                        } else if (!streamInfo.LoggedBackupAdsByType.has(playerType)) {
                                             streamInfo.LoggedBackupAdsByType.add(playerType);
                                             console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads');
                                         }
@@ -2317,6 +2354,21 @@
                     }
                 }
             }
+            // Fork (68.21.0, SwitchBackupLogin): the other kind had ads too (or gave nothing). Go back to the kind the stream
+            // started this search with and to its playlists, so the active backup is not swapped for another ad-laden session.
+            if (loginSwitched && !backupM3u8) {
+                const backToSignedIn = switchBackupLogin(streamInfo);
+                lastResortPlayerType = homeResort.type;
+                lastResortM3u8 = homeResort.m3u8;
+                activeResortM3u8 = homeResort.active;
+                if (!streamInfo.LoggedBackupLoginKeptThisBreak) {
+                    streamInfo.LoggedBackupLoginKeptThisBreak = true;
+                    console.log('[AD DEBUG] ' + (backToSignedIn ? 'Signed-out' : 'Signed-in') + ' backups have ads too — staying with ' + (backToSignedIn ? 'signed-in' : 'signed-out') + ' backups (SwitchBackupLogin)');
+                }
+            } else if (loginSwitched && !streamInfo.LoggedBackupLoginWonThisBreak) {
+                streamInfo.LoggedBackupLoginWonThisBreak = true;
+                console.log('[AD DEBUG] ' + (streamInfo.SignedInBackupMode ? 'Signed-in' : 'Signed-out') + ' backup (' + backupPlayerType + ') is clean where every ' + (streamInfo.SignedInBackupMode ? 'signed-out' : 'signed-in') + ' one had ads — this stream starts with ' + (streamInfo.SignedInBackupMode ? 'signed-in' : 'signed-out') + ' backups from now on (SwitchBackupLogin)');
+            }
             // Picture-by-picture was the last type and did not give a clean playlist: commit the last other ad-laden
             // type instead, as the loop would have done without picture-by-picture.
             // Fork: every probed type carried ads. Keep the active backup type when it was probed (switching between
@@ -2356,7 +2408,10 @@
             // causing buffer reconciliation failures and a forced reload. Check IsShowingAd
             // here to discard stale results.
             if (backupM3u8 && streamInfo.IsShowingAd) {
-                if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
+                const backupSignedOut = useSignedOutBackupToken(streamInfo);
+                // Fork (68.21.0): the same type with the other kind of token is another session, numbered on its own
+                const backupChanged = streamInfo.ActiveBackupPlayerType != backupPlayerType || streamInfo.ActiveBackupSignedOut !== backupSignedOut;
+                if (backupChanged) {
                     // Switch diagnostic: where the backup playlist's newest segment sits relative to the
                     // native one. A backup that ends behind (negative offset) or with few segments makes the
                     // player wait for new segments after the swap — candidate cause of the ad-start freeze.
@@ -2391,7 +2446,7 @@
                 // gap), then shift #EXT-X-MEDIA-SEQUENCE (and Twitch's LIVE-SEQUENCE) on every backup poll.
                 if (AlignBackupSequence) {
                     try {
-                        if (streamInfo.ActiveBackupPlayerType != backupPlayerType || streamInfo.BackupSequenceOffset === null) {
+                        if (backupChanged || streamInfo.BackupSequenceOffset === null) {
                             const alignment = getBackupSequenceOffset(textStr, backupM3u8);
                             const offset = alignment.offset;
                             const nativeInfo = alignment.nativeInfo;
@@ -2411,8 +2466,9 @@
                 servedBackupType = backupPlayerType;
                 streamInfo.ActiveBackupWasClean = !backupPlaylistHasAds(backupM3u8);
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
-                if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
+                if (backupChanged) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
+                    streamInfo.ActiveBackupSignedOut = backupSignedOut;
                     const backupHasAds = backupPlaylistHasAds(backupM3u8);// Fork: an ad-laden commit is never pinned and says so in the log
                     if (!backupHasAds && backupPlayerType !== 'site-PS4') {
                         streamInfo.LastBreakPictureByPictureWon = backupPlayerType === 'picture-by-picture';// Fork (68.16.2); site-PS4 only covers prerolls, so it leaves this as it is
@@ -2433,7 +2489,7 @@
                     if (!backupHasAds && ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && backupPlayerType !== 'picture-by-picture' && !parseBackupCandidate(backupPlayerType).hasPlatformSuffix) || sourceQualityTypes.includes(backupPlayerType))) {
                         streamInfo.PinnedBackupPlayerType = backupPlayerType;
                     }
-                    console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}${useSignedOutBackupToken(streamInfo) ? ', signed-out token' : (BackupTokensSignedOut ? ', signed-in token (signed-out fallback)' : '')}`);
+                    console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}${backupSignedOut ? ', signed-out token' : (streamInfo.SignedInBackupMode ? ', signed-in token (signed-out backups had ads)' : (BackupTokensSignedOut ? ', signed-in token (signed-out fallback)' : ''))}`);
                     if (streamInfo.EscapeHatchFired) {
                         const qualityTier = (backupPlayerType === 'autoplay' || backupPlayerType.startsWith('picture-by-picture')) ? '360p' : 'Source';
                         console.log('[AD DEBUG] Post-escape backup: ' + backupPlayerType + ' (' + qualityTier + ') — recovered from sticky-path freeze');
@@ -2586,6 +2642,11 @@
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;
+                streamInfo.ParkedBackupSessions = null;// Fork (68.21.0): the other kind's sessions had ads in this break
+                if (streamInfo.LoggedSignedInBackupAdsByType) streamInfo.LoggedSignedInBackupAdsByType.clear();
+                streamInfo.LoggedBackupLoginSwitchThisBreak = false;
+                streamInfo.LoggedBackupLoginKeptThisBreak = false;
+                streamInfo.LoggedBackupLoginWonThisBreak = false;
                 streamInfo.RequestedAds?.clear?.();
                 streamInfo.SpoofedAdIds?.clear?.();// New break = fresh ad-spoof dedup set
                 streamInfo.FailedBackupPlayerTypes?.clear?.();
@@ -2792,7 +2853,25 @@
     // Fork (68.20.0, from ryanbr 68.5.124/68.5.126, ryanbr#370; fallback from xBandaku 68.5.56, #90, and TTV-AB 34-36):
     // backup tokens go out signed out unless that failed for this stream
     function useSignedOutBackupToken(streamInfo) {
-        return BackupTokensSignedOut === true && !(streamInfo && streamInfo.SignedInBackupFallback);
+        return BackupTokensSignedOut === true && !(streamInfo && (streamInfo.SignedInBackupFallback || streamInfo.SignedInBackupMode));
+    }
+    // Fork (68.21.0, SwitchBackupLogin; idea: TTV-AB 35.0.0): may the backup search try the other kind of token (signed out / signed in)?
+    // Not with signed-out tokens off, and not after signed-out backups failed for this stream (subscriber-only channels).
+    function mayTryOtherBackupLogin(streamInfo) {
+        return SwitchBackupLogin === true && BackupTokensSignedOut === true && !streamInfo.SignedInBackupFallback;
+    }
+    // Fork (68.21.0): switch the stream's backups to the other kind of token. Each kind keeps its own sessions (a signed-out
+    // and a signed-in 'autoplay' are different sessions with their own ads), so the caches of the current kind are parked
+    // and the other kind's come back. Worker-serialized.
+    function switchBackupLogin(streamInfo) {
+        const parked = streamInfo.ParkedBackupSessions || { encodings: [], startedAt: Object.create(null), adSince: Object.create(null), replacedAt: Object.create(null) };
+        streamInfo.ParkedBackupSessions = { encodings: streamInfo.BackupEncodingsM3U8Cache, startedAt: streamInfo.BackupSessionStartedAt, adSince: streamInfo.BackupSessionAdSince, replacedAt: streamInfo.BackupSessionReplacedAt };
+        streamInfo.BackupEncodingsM3U8Cache = parked.encodings;
+        streamInfo.BackupSessionStartedAt = parked.startedAt;
+        streamInfo.BackupSessionAdSince = parked.adSince;
+        streamInfo.BackupSessionReplacedAt = parked.replacedAt;
+        streamInfo.SignedInBackupMode = !streamInfo.SignedInBackupMode;
+        return streamInfo.SignedInBackupMode;
     }
     // Fork (68.20.0, idea: TTV-AB 36.0.0): a signed-out backup gets its own playback session instead of the page's play_session_id
     function applyBackupPlaySession(urlInfo, signedOut) {
@@ -4568,6 +4647,10 @@
         if (localStorage.getItem('twitchAdSolutions_backupTokensSignedOut') === 'false') {
             BackupTokensSignedOut = false;
             console.log('[AD DEBUG] Signed-out backup tokens disabled via localStorage — backup streams are requested with your login, session and device headers');
+        }
+        if (localStorage.getItem('twitchAdSolutions_switchBackupLogin') === 'false') {
+            SwitchBackupLogin = false;
+            console.log('[AD DEBUG] SwitchBackupLogin disabled via localStorage — backups stay signed out even when every signed-out backup has ads');
         }
         if (localStorage.getItem('twitchAdSolutions_liveMarkerBreakEnd') === 'false') {
             LiveMarkerBreakEnd = false;

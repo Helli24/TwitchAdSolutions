@@ -1,3 +1,16 @@
+## v68.21.1 (2026-12-13)
+
+### Fixed
+- **A backup kind is only kept when it was clean at once** (`switchBackupLogin`). Field log (v129, midroll, 58s): every signed-out and every signed-in backup carried ads; the signed-in `autoplay` session opened during the break was clean after 45s of its own ad, 3s before the live stream, and 68.21.0 then started every later break of that stream with signed-in backups, the worse kind for that account (each break would first spend a search of up to 8 requests on it). Now a kind that wins with a session that never had ads stays the stream's first choice, as before (the case in 68.21.0's field logs). A session that is clean only after its own ad serves the rest of that break, and the next break starts with the kind the break started with. Logged as `Signed-in backup (…) is clean after Ns of its own ad, before the signed-out ones — used for this break only`.
+
+### Changed
+- The loading line shows the release version too: `[AD DEBUG] TwitchAdSolutions vaft v68.21.1 (130) loading` (internal number in brackets). `ourTwitchAdSolutionsVersionName` must match `@version` and `vaft/version.json` (a test checks it).
+- Log: when a session of the other kind of token turns clean during a freeze, the line says so (`A signed-in autoplay session (not the active signed-out one) became clean during freeze — natural recovery`) instead of `Same backup type (autoplay) became clean`.
+- Log: `Fast-autoplay first-try — prior break exhausted Source-tier` no longer appears on the later polls of the break that set it.
+
+### Tests
+- 1271 checks: the field case (signed-in session clean after its own ad: committed, logged as this break only, the next break starts signed out with signed-out tokens only), the recovery line, no fast-autoplay line in the same break, the loading line and its version. Each change was checked by reverting it (8 reverts, each fails a test).
+
 ## v68.21.0 (2026-12-13)
 
 ### Changed

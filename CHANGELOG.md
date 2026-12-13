@@ -1,3 +1,11 @@
+## v68.21.2 (2026-12-13)
+
+### Fixed
+- **A stream no longer stays paused in a background tab after an ad break** (#61). Field log (v130, Chrome, preroll, clean `site-PS4` backup): the tab went to the background during the break, and at its end vaft reloaded the player there. A player reloaded in a background tab does not start by itself, so the stream stayed paused (20s of samples, all paused) until the tab was shown again. The end-of-break reload now waits until the tab is visible again (picture-in-picture counts as visible); until then the stream plays on after the break, renumbered to continue the backup without replaying video (68.20.3). On return vaft first resumes a paused video, then runs the reload 1s later. If another ad break has started by then, the postponed reload is dropped, since that break ends with its own. Log lines: `End-of-break reload (early) postponed — the tab is hidden …`, `Tab visible again — running the end-of-break reload (early) postponed Ns ago`. Set `twitchAdSolutions_deferHiddenReload` to `false` to reload at once, as before.
+
+### Tests
+- 1325 checks: both end-of-break reloads carry the mark (in every test that ends a break), postponing only in a hidden tab without picture-in-picture, the hard reload winning over a soft one, the reload running once and 1s after the resume on return, dropped during a new break, main keeping the return renumbering until the reload, the worker message handler and the opt-out. Each change was checked by reverting it (12 reverts, each fails a test).
+
 ## v68.21.1 (2026-12-13)
 
 ### Fixed

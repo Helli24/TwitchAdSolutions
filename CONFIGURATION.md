@@ -33,7 +33,7 @@ Object.keys(localStorage).filter(k => k.startsWith('twitchAdSolutions_')).forEac
 
 | Key | Default | Effect |
 |---|---|---|
-| `twitchAdSolutions_alignBackupSequence` | `true` | Renumber backup playlists onto the live numbering at the switch. *Fork.* |
+| `twitchAdSolutions_alignBackupSequence` | `true` | Renumber backup playlists onto the live numbering at the switch, and the live stream onto the numbering the player got when it returns from a backup. *Fork.* |
 | `twitchAdSolutions_unhookedPageReload` | `true` | Allow the one-time page reload when vaft missed Twitch's video worker. *Fork.* |
 | `twitchAdSolutions_untrackedReload` | `true` | Reload the player (at most twice per 10 minutes) when an ad shows up in a playlist vaft does not track. *Fork.* |
 | `twitchAdSolutions_sitePs4Backup` | `true` | On the ad when opening a channel (or within 90 s of it), first try the PlayStation stream (`site` on platform `ps4`, full quality). Not used for mid-stream ads. *Fork, from ryanbr.* |

@@ -57,7 +57,7 @@ function workerTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
-        'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
+        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
@@ -279,6 +279,12 @@ function workerTests(format) {
         }
     }
     assertEq(W.getBackupSequenceOffset('#EXTM3U\n#EXTINF:2.000,live\nx.ts', playlist(5, 3, '2026-11-01T00:00:00Z')).offset, 0, 'missing sequence/PDT gives offset 0');
+    // Fork 68.20.3: nearest rounding for the return from a backup (6.472s = 3.24 segments: floor 3, nearest 3; -3.24: floor -4, nearest -3)
+    assertEq(W.getBackupSequenceOffset(playlist(17, 14, '2026-12-13T10:01:00.000Z'), playlist(0, 36, '2026-12-13T10:01:06.472Z')).offset, 30 - 35 + 4, 'floor rounds -3.24 segments down');
+    assertEq(W.getBackupSequenceOffset(playlist(17, 14, '2026-12-13T10:01:00.000Z'), playlist(0, 36, '2026-12-13T10:01:06.472Z'), true).offset, 30 - 35 + 3, 'nearest rounds -3.24 segments to -3');
+    // A playlist that starts with the short last segment of an ad: the segment length is still 2s
+    const shortFirst = playlist(0, 4, '2026-12-13T10:01:06.000Z').replace('#EXTINF:2.000,live', '#EXTINF:0.241,Amazon|1');
+    assertEq(W.getBackupSequenceOffset(playlist(17, 14, '2026-12-13T10:01:00.000Z'), shortFirst, true).offset, 30 - 3 + 3, 'the segment length is the longest segment, not a short first one');
     const shifted = W.shiftMediaSequence(playlist(10630, 2, '2026-10-31T14:25:20.188Z'), 11);
     assert(shifted.includes('#EXT-X-MEDIA-SEQUENCE:10641'), 'shifts MEDIA-SEQUENCE');
     assert(shifted.includes('#EXT-X-TWITCH-LIVE-SEQUENCE:10641'), 'shifts TWITCH-LIVE-SEQUENCE');
@@ -491,7 +497,7 @@ async function mainTests(format) {
     const serializedNames = [...blobSource.matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map((m) => m[1]);
     assert(serializedNames.length >= 20, 'finds the functions serialized into the worker blob (' + serializedNames.length + ')');
     assertDeepEq(serializedNames.filter((name) => !format.hasDeclaration(name)), [], 'every function serialized into the worker blob is declared');
-    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset']) {
+    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup']) {
         assert(serializedNames.includes(name), name + ' is serialized into the worker blob');
     }
     const injectedOptions = [...blobSource.matchAll(/^\s*(\w+) = \$\{(\w+)\};/gm)];
@@ -600,7 +606,8 @@ async function mainTests(format) {
             postTwitchWorkerMessage: (key) => posted.push(key),
             iosSoftReload: false,
             RecoverFromSilentMute: true,
-            setTimeout: () => 1
+            setTimeout: () => 1,
+            setInterval: () => 1, clearInterval() {}, PostReloadLiveEdgePollMs: 250
         });
         return { ctx, logs, srcCalls, posted };
     };
@@ -624,6 +631,83 @@ async function mainTests(format) {
     rl.ctx.doTwitchPlayerTask(false, true);
     assert(rl.logs.join('|').endsWith('Reloading Twitch player (soft)'), 'a reload without a kind logs as before');
 
+    // Fork 68.20.3 (field log v127): after the end-of-break hard reload the player started 13.2s behind live and the
+    // seek came only after a fixed 3000ms, replaying ~3s the backup had already shown
+    section('post-reload live edge (68.20.3)');
+    const driftCtx = () => {
+        const logs = [];
+        const corrected = [];
+        const ctx = format.loadMain(['correctPostReloadDrift'], {
+            console: { log: (m) => logs.push(String(m)) },
+            startDriftCorrection: (v) => corrected.push(v)
+        });
+        return { ctx, logs, corrected };
+    };
+    const mediaAt = (currentTime, bufferedEnd, readyState = 4) => ({ currentTime, readyState, buffered: { length: bufferedEnd === null ? 0 : 1, end: () => bufferedEnd } });
+    let dc = driftCtx();
+    assertEq(dc.ctx.correctPostReloadDrift(mediaAt(0, null), true, Date.now(), false), false, 'nothing buffered yet: not done');
+    assertEq(dc.ctx.correctPostReloadDrift(mediaAt(0, 4, 2), true, Date.now(), false), false, 'readyState below 3: not done');
+    let media = mediaAt(6.8, 20);
+    assertEq(dc.ctx.correctPostReloadDrift(media, true, Date.now() - 800, false), true, 'hard reload 13.2s behind: done');
+    assertEq(media.currentTime, 20, 'it seeks to the live edge');
+    assert(dc.logs.length === 1 && dc.logs[0].includes('Post-hard-reload seek to live — 13.2s behind 0.8s after the reload'), 'the seek log says how soon after the reload');
+    dc = driftCtx();
+    media = mediaAt(17, 20);
+    assertEq(dc.ctx.correctPostReloadDrift(media, true, Date.now(), false), false, 'a small drift before 3s: left to the 3000ms check');
+    assert(media.currentTime === 17 && dc.corrected.length === 0 && dc.logs.length === 0, 'and nothing is changed');
+    assertEq(dc.ctx.correctPostReloadDrift(media, true, Date.now(), true), true, 'the 3000ms check takes it');
+    assert(dc.corrected.length === 1 && dc.logs[0].includes('Post-reload live drift correction: 3.0s behind'), 'with the gradual drift correction, as before');
+    dc = driftCtx();
+    media = mediaAt(6.8, 20);
+    dc.ctx.correctPostReloadDrift(media, false, Date.now(), true);
+    assert(media.currentTime === 6.8 && dc.corrected.length === 1, 'a soft reload never seeks (as before)');
+    // The real doTwitchPlayerTask: the check runs on the new <video> right after a hard reload
+    const liveEdgeReload = (hard) => {
+        const logs = [];
+        const intervals = [];
+        const timeouts = [];
+        const oldVideo = Object.assign(mediaAt(90, 102), { muted: true, paused: false, ended: false, isConnected: true });
+        const newVideo = Object.assign(mediaAt(6.8, 20), { muted: false, paused: false, ended: false, isConnected: true });
+        let current = oldVideo;
+        const player = { isPaused: () => false, core: { paused: false, state: {} }, pause() {}, play() { return Promise.resolve(); }, getHTMLVideoElement: () => current };
+        const ctx = format.loadMain(['isRecoveryReloadKind', 'correctPostReloadDrift', 'doTwitchPlayerTask'], {
+            console: { log: (m) => logs.push(String(m)) },
+            getPlayerAndState: () => ({ player, state: { setSrc() {} } }),
+            playerBufferState: { userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0, lastReloadDesc: '' },
+            document: { pictureInPictureElement: null, addEventListener() {}, removeEventListener() {}, getElementsByTagName: () => [current] },
+            localStorage: { getItem: () => null, setItem() {} },
+            getPlayerVideoElement: () => current,
+            postTwitchWorkerMessage() {},
+            iosSoftReload: false,
+            RecoverFromSilentMute: true,
+            startDriftCorrection() { logs.push('drift correction started'); },
+            setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; },
+            setInterval: (fn, ms) => { intervals.push({ fn, ms, cleared: false }); return intervals.length; },
+            clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true; },
+            PostReloadLiveEdgePollMs: 250
+        });
+        ctx.doTwitchPlayerTask(false, true, hard ? 'early' : 'post-ad');
+        return { logs, intervals, timeouts, oldVideo, newVideo, setCurrent: (v) => { current = v; } };
+    };
+    let le = liveEdgeReload(true);
+    assertEq(le.intervals.length, 1, 'a hard reload starts the live-edge check');
+    assertEq(le.intervals[0].ms, 250, 'every 250ms');
+    le.intervals[0].fn();
+    assertEq(le.oldVideo.currentTime, 90, 'the old <video> (12s of buffer ahead) is never touched');
+    assertEq(le.intervals[0].cleared, false, 'and the check goes on');
+    le.setCurrent(le.newVideo);
+    le.intervals[0].fn();
+    assertEq(le.newVideo.currentTime, 20, 'the new <video> 13.2s behind is moved to the live edge at once');
+    assertEq(le.intervals[0].cleared, true, 'and the check stops');
+    le.newVideo.currentTime = 16;// playing on, 4s behind its buffer end
+    le.timeouts.find((t) => t.ms === 3000).fn();
+    assertEq(le.logs.filter((l) => l.includes('Post-hard-reload seek') || l.includes('drift correction')).length, 1, 'the 3000ms check does not act a second time');
+    le = liveEdgeReload(false);
+    assertEq(le.intervals.length, 0, 'a soft reload has no early check');
+    le.setCurrent(le.newVideo);
+    le.timeouts.find((t) => t.ms === 3000).fn();
+    assert(le.logs.some((l) => l.includes('Post-reload live drift correction: 13.2s behind')), 'a soft reload keeps the 3000ms drift correction');
+
     // 68.18.0 (from ryanbr#342): a reload under Auto quality leaves the saved preference on Auto
     const qualityReload = (saved) => {
         const store = { 'video-quality': saved };
@@ -640,7 +724,8 @@ async function mainTests(format) {
             localStorageHookFailed: false,
             iosSoftReload: false,
             RecoverFromSilentMute: true,
-            setTimeout: () => 1
+            setTimeout: () => 1,
+            setInterval: () => 1, clearInterval() {}, PostReloadLiveEdgePollMs: 250
         });
         ctx.doTwitchPlayerTask(false, true, 'worker-recovery');
         return writes.filter(([k]) => k === 'video-quality');
@@ -1051,7 +1136,7 @@ async function mainTests(format) {
 async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
-        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'describeRequestUrl', 'noteUntrackedPlaylist',
+        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];
@@ -1682,6 +1767,104 @@ async function backupTests(format) {
     assertEq(info.ActiveBackupWasClean, true, 'and is a clean commit');
     adTypes = new Set();
     await breakEnd(info, 6010);
+
+    // Fork 68.20.3 (field log v127, page opened during a preroll): the backup was renumbered onto main 0..2 at the
+    // switch; main numbers its ad segments too and each ad ends on a short one, so after the ad main's live video
+    // was numbered 2 higher than the same video on the backup and the player replayed it. Timing modeled on
+    // ryanbr's fixture midroll-pageopen2 (30.231s + 30.241s ads, 32 segments, live at 32).
+    section('return from a backup lines up with the numbering the player got (68.20.3)');
+    {
+        const adStart = Date.parse('2026-12-13T10:00:00.000Z');
+        const iso = (ms) => new Date(ms).toISOString();
+        const adDurs = [];
+        for (let k = 0; k < 2; k++) {
+            for (let j = 0; j < 15; j++) adDurs.push(2);
+            adDurs.push(k === 0 ? 0.231 : 0.241);
+        }
+        const adEnd = adStart + Math.round(adDurs.reduce((a, b) => a + b, 0) * 1000);// 60.472s
+        // Main playlist: the first `ads` ad segments from 0 (#EXT-X-START until Twitch releases the block), then `lives` live ones
+        const mainPoll = (ads, lives) => {
+            const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-START:TIME-OFFSET=0.000', '#EXT-X-MEDIA-SEQUENCE:0',
+                '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="' + iso(adStart) + '",DURATION=30.231,X-TV-TWITCH-AD-ROLL-TYPE="PREROLL"',
+                '#EXT-X-DATERANGE:ID="stitched-ad-2",CLASS="twitch-stitched-ad",START-DATE="' + iso(adStart + 30231) + '",DURATION=30.241,X-TV-TWITCH-AD-ROLL-TYPE="PREROLL"'];
+            if (lives > 0) {
+                lines.push('#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="' + iso(adEnd) + '",STREAM-SOURCE="live"');
+            }
+            let at = adStart;
+            for (let k = 0; k < ads; k++) {
+                lines.push('#EXT-X-PROGRAM-DATE-TIME:' + iso(at), '#EXTINF:' + adDurs[k].toFixed(3) + ',Amazon|1', 'https://native.invalid/ad-' + k + '.ts');
+                at += Math.round(adDurs[k] * 1000);
+            }
+            for (let k = 0; k < lives; k++) {
+                lines.push('#EXT-X-PROGRAM-DATE-TIME:' + iso(adEnd + k * 2000), '#EXTINF:2.000,live', 'https://native.invalid/live-' + (32 + k) + '.ts');
+            }
+            return lines.join('\n');
+        };
+        // Backup: a session of its own numbered in the 800s, its segment `seq` dated adStart + 4s + (seq - 857) * 2s
+        let backupLast = 857;
+        const backupFetch = async (url) => {
+            if (new URL(url).hostname === 'usher.ttvnw.net') return realFetch(url);
+            const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:' + (backupLast - 13)];
+            for (let s = backupLast - 13; s <= backupLast; s++) {
+                lines.push('#EXT-X-PROGRAM-DATE-TIME:' + iso(adStart + 4000 + (s - 857) * 2000), '#EXTINF:2.000,live', 'https://backup.invalid/live-' + s + '.ts');
+            }
+            return { status: 200, text: async () => lines.join('\n') };
+        };
+        const seqOf = (playlistText, segUrl) => {
+            let seq = parseInt(playlistText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)[1]);
+            for (const line of playlistText.split('\n')) {
+                if (line.startsWith('https://')) {
+                    if (line === segUrl) return seq;
+                    seq++;
+                }
+            }
+            return null;
+        };
+        info = newTrackedStream();
+        info.CreatedAt = Date.now();// page opened during the preroll
+        logs.length = 0;
+        messages.length = 0;
+        W.AdSegmentCache = new Map();
+        out = await W.processM3U8(variantUrl, mainPoll(3, 0), backupFetch);
+        assert(logs.some((l) => l.includes('Aligning backup media sequence by -855')), 'the backup is renumbered onto main 0..2 at the switch');
+        assertEq(seqOf(out, 'https://backup.invalid/live-857.ts'), 2, 'backup 857 is served as 2');
+        backupLast = 885;
+        out = await W.processM3U8(variantUrl, mainPoll(30, 0), backupFetch);
+        assertEq(seqOf(out, 'https://backup.invalid/live-885.ts'), 30, 'the last backup playlist ends at 30 (' + iso(adStart + 60000).substring(11, 23) + ')');
+        assertEq(info.ReturnSequenceOffset, 0, 'no return offset while the backup is served');
+        out = await W.processM3U8(variantUrl, mainPoll(32, 4), backupFetch);
+        assertEq(info.IsShowingAd, true, 'the first live-marker poll does not end the break yet');
+        assertEq(info.ReturnSequenceOffset, -2, 'main is renumbered by -2');
+        assertEq(seqOf(out, 'https://native.invalid/live-32.ts'), 30, 'main live 32 (dated 60.472s, the second the player already got as 30) is numbered 30, so the player skips it');
+        assertEq(seqOf(out, 'https://native.invalid/live-33.ts'), 31, 'the next new number is main live 33 (62.472s): no video replayed');
+        assert(logs.some((l) => l.includes('Back on the main stream after the') && l.includes('player got up to segment 30 (10:01:00.000)') && l.includes('main has 35 (10:01:06.472)') && l.includes('renumbering main by -2')), 'the return is logged with both numberings');
+        assert(!/SEQUENCE:-/.test(out), 'no negative sequence number');
+        assert(!out.includes('#EXT-X-START'), 'the leftover #EXT-X-START is dropped, so a reloaded player starts at the live edge');
+        assert(logs.some((l) => l.includes('Playlist marked live after the last ad') && l.includes('dropping its #EXT-X-START')), 'and that is logged');
+        logs.length = 0;
+        out = await W.processM3U8(variantUrl, mainPoll(32, 5), backupFetch);
+        assertEq(seqOf(out, 'https://native.invalid/live-36.ts'), 34, 'the next main poll keeps the renumbering');
+        assert(!logs.some((l) => l.includes('Back on the main stream')), 'the return is logged once');
+        out = await W.processM3U8(variantUrl, mainPoll(32, 6), backupFetch);
+        assertEq(info.IsShowingAd, false, 'three live-marker polls end the break');
+        assertEq(seqOf(out, 'https://native.invalid/live-37.ts'), 35, 'the break-end poll is renumbered too');
+        assert(messages.some((m) => m.key === 'ReloadPlayer'), 'the end-of-break reload is requested');
+        W.HasTriggeredPlayerReload = true;
+        out = await W.processM3U8(variantUrl, mainPoll(32, 7), backupFetch);
+        assertEq(info.ReturnSequenceOffset, 0, 'the reloaded player gets main\'s own numbering');
+        assertEq(seqOf(out, 'https://native.invalid/live-38.ts'), 38, 'main is served unchanged after the reload');
+        // Opt-out: the return is left alone
+        W.AlignBackupSequence = false;
+        info = newTrackedStream();
+        backupLast = 857;
+        await W.processM3U8(variantUrl, mainPoll(3, 0), backupFetch);
+        backupLast = 885;
+        await W.processM3U8(variantUrl, mainPoll(30, 0), backupFetch);
+        out = await W.processM3U8(variantUrl, mainPoll(32, 4), backupFetch);
+        assert(info.ReturnSequenceOffset === 0 && seqOf(out, 'https://native.invalid/live-32.ts') === 32, 'alignBackupSequence=false: main is served unchanged');
+        W.AlignBackupSequence = true;
+        await breakEnd(info, 100);
+    }
 
     section('site-PS4 backup (68.15.0)');
     // Since Dec 2 every web backup type can carry the preroll; site on platform ps4 was clean on prerolls

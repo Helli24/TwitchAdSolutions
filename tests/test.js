@@ -1809,6 +1809,26 @@ section('vaft.user.js and vaft-ublock-origin.js in sync');
 const pairDifferences = findPairDifferences();
 assertDeepEq(pairDifferences, [], 'no code differences between the two formats');
 
+// Every script function called from a function in the worker blob must be in the blob too: the blob is a
+// separate script, so a missing one throws ReferenceError there (v68.20.0/68.20.1: every backup token failed).
+// The unit tests load functions by name and cannot see this.
+section('worker blob completeness (68.20.2)');
+for (const format of formats) {
+    const blob = new Set(format.blobFunctionNames());
+    const missing = [];
+    for (const name of blob) {
+        if (!format.hasDeclaration(name)) continue;
+        const code = format.declarationSource(name).replace(/\/\/[^\n]*/g, '');
+        for (const fn of format.functionNames()) {
+            if (!blob.has(fn) && new RegExp('(^|[^.\\w$])' + fn + '\\(').test(code)) {
+                missing.push(name + ' calls ' + fn);
+            }
+        }
+    }
+    assert(blob.has('processM3U8') && blob.has('getAccessToken'), '[' + format.name + '] the blob list is found');
+    assertDeepEq(missing, [], '[' + format.name + '] every function a worker function calls is in the worker blob');
+}
+
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed > 0 ? 1 : 0);
 })().catch((err) => {

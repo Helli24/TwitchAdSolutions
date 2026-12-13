@@ -1,3 +1,11 @@
+## v68.20.2 (2026-12-13)
+
+### Fixed
+- **Backup streams work again** — in v68.20.0 and v68.20.1 every backup token request failed with `useSignedOutBackupToken is not defined` (field log, v126): the new functions `useSignedOutBackupToken`, `applyBackupPlaySession`, `noteSignedOutBackupResult` and `backupPlaylistHasAds` were not inserted into the worker blob, which is a separate script. vaft found no backup at all and blanked the ads (black picture for the whole break). They are in the blob now, so signed-out backups (68.20.0) and the live-marker rule for backups (68.20.1) run for the first time.
+
+### Tests
+- 1035 checks. New: every script function that a function in the worker blob calls must itself be in the blob, checked for both formats. The unit tests load functions by name and could not see the missing ones; this check fails on v68.20.0/68.20.1.
+
 ## v68.20.1 (2026-12-13)
 
 ### Changed

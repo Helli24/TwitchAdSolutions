@@ -25,7 +25,7 @@ uBlock files have `twitch-videoad.js text/javascript` as line 1 (not valid JS �
 
 ## Versions
 
-Bump `@version` (userscript header), `ourTwitchAdSolutionsVersionName` (both script files), `ourTwitchAdSolutionsVersion` and `vaft/version.json` together for functional changes (a test checks they match). Current: vaft 68.21.2/131 (the loading line shows both), twitch-brave-fix 1.3.1/5.
+Bump `@version` (userscript header), `ourTwitchAdSolutionsVersionName` (both script files), `ourTwitchAdSolutionsVersion` and `vaft/version.json` together for functional changes (a test checks they match). Current: vaft 68.21.3/132 (the loading line shows both), twitch-brave-fix 1.3.1/5.
 
 ## localStorage Config
 
@@ -68,7 +68,7 @@ All read at init, injected into worker blob:
 
 ## Key Architecture (vaft)
 
-- **Buffer monitor** (`monitorPlayerBuffering`) — polls player state every 0.6s (`PlayerBufferingDelay`), 1.8s in a hidden tab outside an ad break and PiP. Detects stalls, fires pause/play or reload. Scheduling only through `scheduleMonitorTick(delay)`, which replaces the single pending tick (never call `setTimeout(monitorPlayerBuffering, …)` or `monitorPlayerBuffering()` from elsewhere: upstream that started an extra chain on every tab return, ryanbr#267). Each tick schedules its successor first (survives exceptions) and replaces it with the visibility-aware delay at the end; `hookMonitorVisibility()` moves the pending tick to 100ms when the tab becomes visible.
+- **Buffer monitor** (`monitorPlayerBuffering`) — polls player state every 0.6s (`PlayerBufferingDelay`), 1.8s in a hidden tab outside an ad break and PiP. Detects stalls, fires pause/play or reload. Scheduling only through `scheduleMonitorTick(delay)`, which replaces the single pending tick (never call `setTimeout(monitorPlayerBuffering, …)` or `monitorPlayerBuffering()` from elsewhere: upstream that started an extra chain on every tab return, ryanbr#267). Each tick schedules its successor first (survives exceptions) and replaces it with the visibility-aware delay at the end; `hookMonitorVisibility()` moves the pending tick to 100ms when the tab becomes visible. In a hidden tab (68.21.3, #61, from ryanbr 68.5.31) the post-break wedge check skips its ticks and drops its frame baseline unless picture-in-picture is active (`isVideoPresentationHidden()`; Chrome decodes no video in a background tab, which looked like a wedge and the pause/play nudge left the player paused), and the `Position jumped` drift check is skipped, its first visible tick only taking a new baseline (`positionBaselineStale`).
 - **Reload cooldown** — 30s default, auto-escalates to 90s if 3+ reloads in 5 minutes.
 - **Reload cap** — buffer monitor reloads at most once per recovery window (`recoveryReloadUsed`).
 - **Grace periods** — 15s after reload, 10s after backup switch. Buffer monitor skips fixes during these.

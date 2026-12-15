@@ -741,7 +741,7 @@ async function mainTests(format) {
         const listeners = {};
         const counts = { ticks: 0 };
         const doc = { hidden: false, pictureInPictureElement: null, addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); } };
-        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'isDocumentHidden', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
+        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'isDocumentHidden', 'isVideoPresentationHidden', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
             setTimeout: (fn, ms) => { const id = clock.nextId++; clock.timers.set(id, { at: clock.now + ms, fn }); return id; },
             clearTimeout: (id) => clock.timers.delete(id),
             document: doc,
@@ -813,7 +813,7 @@ async function mainTests(format) {
         const video = { ended: false, readyState: 1, paused: true, networkState: 2, addEventListener() {}, __tasIntentHooked: true };
         const player = { getHTMLVideoElement: () => video, isPaused: () => true, core: { state: {} } };
         const state = { props: { content: { type: 'live' } } };
-        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'isDocumentHidden', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
+        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'isDocumentHidden', 'isVideoPresentationHidden', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
             setTimeout: () => 1, clearTimeout() {},
             document: { hidden: false, pictureInPictureElement: null, addEventListener() {} },
             getPlayerAndState: () => ({ player, state }),
@@ -829,6 +829,83 @@ async function mainTests(format) {
     };
     assertDeepEq(loadingCircle(false), [[false, true, 'early']], 'a stalled player during an ad break is reloaded after 3s');
     assertDeepEq(loadingCircle(true), [], 'no reload while every backup type carries ads');
+
+    // Fork (68.21.3, #61, from ryanbr 68.5.31): Chrome stops decoding video in a hidden tab, so the post-break wedge check
+    // and the position-jump drift check must not act there. Runs the real monitorPlayerBuffering tick by tick.
+    section('wedge and drift checks in a hidden tab (68.21.3, #61, from ryanbr 68.5.31)');
+    const makePlayback = (options = {}) => {
+        const doc = { hidden: !!options.hidden, pictureInPictureElement: options.pip ? {} : null, addEventListener() {} };
+        // The video plays on (currentTime +0.6s per tick) but decodes frames only while visible, like Chrome
+        const video = { ended: false, paused: false, readyState: 4, videoWidth: 1280, currentTime: 100, frames: 1000, networkState: 2,
+            buffered: { length: 1, start: () => 0, end: () => 200 }, addEventListener() {}, __tasIntentHooked: true,
+            getVideoPlaybackQuality() { return { totalVideoFrames: this.frames }; } };
+        const coreState = { position: 100, bufferedPosition: 102 };
+        const player = { core: { state: coreState }, getHTMLVideoElement: () => video, isPaused: () => false, getState: () => 'Playing', getBufferDuration: () => 2 };
+        const state = { props: { content: { type: 'live' } } };
+        const tasks = [];
+        const drifts = [];
+        const logs = [];
+        const pbs = { isLive: true, inAdBreak: false, wedgePrevInAdBreak: true, hasStreamStarted: true, userPauseIntent: false,
+            lastFixTime: options.blockBufferCheck ? Date.now() + 1e9 : 0, lastReloadAt: 0, lastBackupSwitchAt: 0, position: 0, bufferedPosition: 0, bufferDuration: 0, numSame: 0, fixAttempts: 0 };
+        const ctx = format.loadMain(['playerForMonitoringBuffering', 'monitorTickTimer', 'scheduleMonitorTick', 'isDocumentHidden', 'isVideoPresentationHidden', 'hookMonitorVisibility', 'monitorPlayerBuffering'], {
+            setTimeout: () => 1, clearTimeout() {},
+            document: doc,
+            console: { log: (m) => logs.push(String(m)), error() {} },
+            getPlayerAndState: () => ({ player, state }),
+            checkUnhookedPlayerWorker() {}, checkAdWatchdog() {}, checkPlayerErrorRecovery() {},
+            isActivelyStrippingAds: false,
+            playerBufferState: pbs,
+            doTwitchPlayerTask: (...args) => tasks.push(args),
+            startDriftCorrection: () => drifts.push(1),
+            updateAdblockBanner() {}, hideTwitchAdOverlays() {},
+            PlayerBufferingDelay: 600, PlayerBufferingMinRepeatDelay: 8000, PlayerBufferingDangerZone: 1, PlayerBufferingSameStateCount: 3,
+            PlayerBufferingPrerollCheckEnabled: false, PlayerBufferingPrerollCheckOffset: 5, PlayerBufferingDoPlayerReload: false,
+            DisableReloadCap: false, DisablePostBreakWedge: false
+        });
+        const tick = (n = 1, positionStep = 0.6) => {
+            for (let i = 0; i < n; i++) {
+                ctx.monitorPlayerBuffering();
+                video.currentTime += 0.6;
+                coreState.position += positionStep;
+                coreState.bufferedPosition += positionStep;
+                if (!doc.hidden || doc.pictureInPictureElement) video.frames += 18;
+            }
+        };
+        return { doc, video, pbs, tasks, drifts, logs, tick };
+    };
+    const wedgeNudges = (pb) => pb.logs.filter((l) => l.includes('Post-break video wedge')).length;
+    let pb = makePlayback({ hidden: false, blockBufferCheck: true });
+    pb.tick(1);
+    pb.doc.hidden = true;
+    pb.tick(30);
+    assertEq(wedgeNudges(pb), 0, 'hidden tab after a break: no wedge nudge although no frames are decoded (field log #61: pause/play left the player paused)');
+    assertDeepEq(pb.tasks, [], 'hidden tab after a break: no pause/play and no reload');
+    assertEq(pb.pbs.wedgeEvalsRemaining, 40, 'hidden ticks do not use up the watch window');
+    assertEq(pb.pbs.wedgeLastTime, -1, 'hidden ticks drop the baseline');
+    pb.doc.hidden = false;
+    pb.tick(10);
+    assertEq(wedgeNudges(pb), 0, 'back in the visible tab with frames decoded: still no nudge (the hidden span is not compared against zero new frames)');
+    pb = makePlayback({ hidden: false, blockBufferCheck: true });
+    pb.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 1000 });
+    pb.tick(10);
+    assertEq(wedgeNudges(pb), 1, 'visible tab, frames really stuck: the wedge check still nudges');
+    assertDeepEq(pb.tasks, [[true, false]], 'visible tab: the nudge is a pause/play');
+    pb = makePlayback({ hidden: true, pip: true, blockBufferCheck: true });
+    pb.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 1000 });
+    pb.tick(10);
+    assertEq(wedgeNudges(pb), 1, 'picture-in-picture counts as visible: a real wedge is still caught');
+
+    const driftStarts = (pb) => pb.logs.filter((l) => l.includes('Position jumped')).length;
+    pb = makePlayback({ hidden: true });
+    pb.pbs.wedgeEvalsRemaining = 0;
+    pb.tick(6, 6);
+    assertEq(driftStarts(pb), 0, 'hidden tab: stretched timers make the position jump 6s per tick, no drift correction');
+    assertEq(pb.drifts.length, 0, 'hidden tab: the stream is not played at 1.1x');
+    pb.doc.hidden = false;
+    pb.tick(1, 6);
+    assertEq(driftStarts(pb), 0, 'first visible tick: only a new baseline, no jump against the position from the hidden tab');
+    pb.tick(1, 6);
+    assertEq(driftStarts(pb), 1, 'visible tab: a real 6s jump still starts the drift correction');
 
     section('ad-block banner text (68.15.1)');
     const bannerCtx = format.loadMain(['adblockBannerText'], {});

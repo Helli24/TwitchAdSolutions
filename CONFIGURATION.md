@@ -45,7 +45,7 @@ Object.keys(localStorage).filter(k => k.startsWith('twitchAdSolutions_')).forEac
 | `twitchAdSolutions_switchBackupLogin` | `true` | When no signed-out backup is clean, try signed-in backups in the same search (and the other way round). A clean one becomes the stream's first choice for the next breaks if it was clean at once; one that was clean only after its own ad serves only that break. Helps accounts where signed-out backups get ads of their own while signed-in ones are clean. `false` stays with signed-out backups. Only with `backupTokensSignedOut` on. *Fork (68.21.0), idea from TTV-AB 35.0.0.* |
 | `twitchAdSolutions_liveMarkerBreakEnd` | `true` | End an ad break as soon as Twitch marks the stream live again instead of waiting 20–30 s for the leftover ad markers. Since 68.20.1 a backup stream marked live again after its ad counts as ad-free too. *Fork, from ryanbr.* |
 | `twitchAdSolutions_pictureByPictureBackup` | `true` | When every other backup stream carries ads, also try Twitch's mini-player stream (360p) as the last one. *Fork.* |
-| `twitchAdSolutions_deferHiddenReload` | `true` | When an ad break ends while the tab is in the background, wait with the end-of-break player reload until the tab is visible again (a player reloaded in a background tab stays paused). `false` reloads at once, as before 68.21.2. *Fork.* |
+| `twitchAdSolutions_deferHiddenReload` | `true` | When an ad break ends while the tab is in the background, wait with the end-of-break player reload until the tab is visible again (a player reloaded in a background tab stays paused). `false` reloads at once, as before 68.21.2; the reloaded player then stays paused until the tab is shown. This option does not decide whether the stream plays on in the background. *Fork.* |
 | `twitchAdSolutions_errorRecovery` | `true` | Replace the player (at most twice per 10 minutes) when Twitch shows error #1000–#4000 after a vaft reload or during an ad break. *Fork.* |
 | `twitchAdSolutions_backupSwapFirst` | `true` | Swap to a backup stream on ad detect. `false` strips ad segments from the live stream instead (legacy). |
 | `twitchAdSolutions_fastAutoplayFirstTry` | `true` | After a break that needed 360p, try 360p first on the next break; after a break saved by the mini-player stream, try that one right after it. |
@@ -55,7 +55,7 @@ Object.keys(localStorage).filter(k => k.startsWith('twitchAdSolutions_')).forEac
 | `twitchAdSolutions_earlyReloadPollThreshold` | `3` | Playlist polls (~2 s each) of frozen playback before an early reload; `0` disables it. |
 | `twitchAdSolutions_driftCorrectionRate` | `1.1` | Playback rate used to catch up to live after a reload; `0` disables it. |
 | `twitchAdSolutions_softReloadNoStrip` | `true` | Use a soft reload after breaks that stripped no segments. |
-| `twitchAdSolutions_disablePostBreakWedge` | not set | `true` disables the "audio plays, video frozen" recovery after breaks. |
+| `twitchAdSolutions_disablePostBreakWedge` | not set | `true` disables the "audio plays, video frozen" recovery after breaks. It never runs in a hidden tab without picture-in-picture (68.21.3, from ryanbr 68.5.31). |
 | `twitchAdSolutions_disableAdSpoofing` | `true` (off) | `false` sends fake "ad watched" events to Twitch. Not recommended. |
 | `twitchAdSolutions_iosSoftReload` | `true` | iPhone/iPad only: soft instead of hard reloads. |
 

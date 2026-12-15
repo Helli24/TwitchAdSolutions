@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.21.2
+// @version      68.21.3
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,8 +47,8 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 131;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.21.2';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 132;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.21.3';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -3053,6 +3053,7 @@
         channelName: null,
         hasStreamStarted: false,
         position: 0,
+        positionBaselineStale: false,// Fork (68.21.3, from ryanbr 68.5.31): set while hidden; the first visible tick skips the jump comparison
         bufferedPosition: 0,
         bufferDuration: 0,
         numSame: 0,
@@ -3660,7 +3661,15 @@
                         // operates on currentTime which is already at live edge. Rate-limit collapses the spam to a
                         // single drift attempt per 30s window, leaving real-drift paths (buffer-gap seek, post-reload)
                         // unaffected since they call startDriftCorrection() directly without going through this detector.
-                        if (playerBufferState.position > 0 && position - playerBufferState.position > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
+                        // Fork (68.21.3, from ryanbr 68.5.31, ryanbr/TwitchAdSolutions@c70dc59d03f6d38e0e0c63dcec5891dd44be0373):
+                        // not on a hidden page. Background timers stretch past the hidden poll delay, so a fixed 5s delta read
+                        // as a jump on almost every tick and played the stream at 1.1x in the background. The first visible
+                        // tick only takes a new baseline, since it compares against a position from before the tab was hidden.
+                        if (isDocumentHidden()) {
+                            playerBufferState.positionBaselineStale = true;
+                        } else if (playerBufferState.positionBaselineStale) {
+                            playerBufferState.positionBaselineStale = false;
+                        } else if (playerBufferState.position > 0 && position - playerBufferState.position > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
                             console.log('[AD DEBUG] Position jumped ' + (position - playerBufferState.position).toFixed(1) + 's — starting drift correction');
                             startDriftCorrection(player.getHTMLVideoElement?.());
                             playerBufferState.lastDriftStartedAt = Date.now();
@@ -3697,7 +3706,16 @@
                 playerBufferState.wedgeActions = 0;
             }
             playerBufferState.wedgePrevInAdBreak = wedgeInAd;
-            if (!DisablePostBreakWedge && !wedgeInAd && (playerBufferState.wedgeEvalsRemaining || 0) > 0
+            // Fork (68.21.3, #61, from ryanbr 68.5.31, ryanbr/TwitchAdSolutions@c70dc59d03f6d38e0e0c63dcec5891dd44be0373):
+            // Chrome stops decoding video in a hidden tab while audio and currentTime go on, which is exactly the
+            // "audio running, video frozen" signature. Field log #61 (v131, default deferHiddenReload): the stream played on
+            // in a background tab after the break, then this check fired a pause/play nudge and the player stayed paused.
+            // Hidden ticks are skipped and drop the baseline (otherwise the first visible tick compares the whole hidden span
+            // against zero new frames); they do not use up the watch window. Picture-in-picture still counts as visible.
+            if (isVideoPresentationHidden()) {
+                playerBufferState.wedgeLastTime = -1;
+                playerBufferState.wedgeLastFrames = -1;
+            } else if (!DisablePostBreakWedge && !wedgeInAd && (playerBufferState.wedgeEvalsRemaining || 0) > 0
                 && !playerBufferState.userPauseIntent && playerForMonitoringBuffering
                 && playerForMonitoringBuffering.state?.props?.content?.type === 'live') {
                 try {
@@ -4537,6 +4555,11 @@
     // FrankerFaceZ Enhancing overrides document.hidden on the document itself (Object.defineProperty) and reports
     // "visible" for a few seconds after the tab is left, then sends its own visibilitychange; reading the getter
     // from Document.prototype bypasses that. Falls back to document.hidden. Main thread; never throws.
+    // Fork (68.21.3, from ryanbr 68.5.31): hidden and not in picture-in-picture, i.e. the browser may not be presenting video
+    // frames at all. Main thread only.
+    function isVideoPresentationHidden() {
+        return isDocumentHidden() && !(typeof document !== 'undefined' && document.pictureInPictureElement);
+    }
     function isDocumentHidden() {
         if (isDocumentHidden.read === undefined) {
             isDocumentHidden.read = null;

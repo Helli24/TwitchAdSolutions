@@ -58,7 +58,7 @@ function workerTests(format) {
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
         'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
+        'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
 
@@ -1277,7 +1277,7 @@ async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
         'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
-        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
+        'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -1598,8 +1598,118 @@ async function backupTests(format) {
         W[flag] = !value;
         await breakEnd(info, 9410);
     }
+    section('one backup search per stream at a time (68.21.4)');
+    // Field log #36 (v131, midroll, every signed-out and signed-in type with ads): each search took 1-1.9s, the next poll
+    // started its own while the previous one ran, and their login switches flipped each other: the log said
+    // 'Signed-out backups have ads too — staying with signed-in backups', and the token kind changed on every poll
+    info = newTrackedStream();
+    info.LastPlayerReload = 0;
+    adTypes = new Set([...signedOutAds, ...signedOutAds.map((t) => t + '-in')]);
+    requested.length = 0;
+    requestedSignedOut.length = 0;
+    logs.length = 0;
+    let outs = await Promise.all([W.processM3U8(variantUrl, nativeAds(9500), realFetch), W.processM3U8(variantUrl, nativeAds(9501), realFetch)]);
+    assert(!logs.some((l) => l.includes('Signed-out backups have ads too')), 'two polls at once: no inverted login line');
+    assertEq(logs.filter((l) => l.includes('Signed-in backups have ads too — staying with signed-out backups')).length, 1, 'two polls at once: the first search switches and comes back (logged once)');
+    assertEq(info.SignedInBackupMode, false, 'two polls at once: the stream stays signed out');
+    assertEq(info.ActiveBackupSignedOut, true, 'two polls at once: the committed backup is signed out');
+    assert(outs.every((o) => !o.includes('-in.backup.invalid')), 'two polls at once: no poll gets a signed-in playlist');
+    assertEq(logs.filter((l) => l.includes('Switch diag')).length, 1, 'two polls at once: one backup switch, not one per poll');
+    assertEq(info.BackupSearch, null, 'two polls at once: no search left running');
+    logs.length = 0;
+    outs = await Promise.all([W.processM3U8(variantUrl, nativeAds(9502), realFetch), W.processM3U8(variantUrl, nativeAds(9503), realFetch), W.processM3U8(variantUrl, nativeAds(9504), realFetch)]);
+    assertEq(info.ActiveBackupSignedOut, true, 'three more polls at once: still signed out');
+    assert(!logs.some((l) => l.includes('Switch diag') || l.includes('Aligning backup media sequence')), 'three more polls at once: no new switch or alignment');
+    await breakEnd(info, 9510);
+    // beginBackupSearch / endBackupSearch on their own
+    {
+        const si = { BackupSearch: null };
+        const first = await W.beginBackupSearch(si, 1000);
+        assert(first && si.BackupSearch === first, 'begin: no running search, this one runs');
+        let secondDone = false;
+        const secondPromise = W.beginBackupSearch(si, 1000).then((t) => { secondDone = true; return t; });
+        await new Promise((r) => setTimeout(r, 20));
+        assertEq(secondDone, false, 'begin: the next one waits for the running search');
+        const endedAt = Date.now();
+        W.endBackupSearch(si, first);
+        const second = await secondPromise;
+        assert(Date.now() - endedAt < 200, 'end: the waiting one goes on at once');
+        assert(second && second !== first && si.BackupSearch === second, 'begin: after the end the waiting one runs');
+        W.endBackupSearch(si, first);
+        assertEq(si.BackupSearch, second, 'end of an older search leaves the running one alone');
+        const waitStart = Date.now();
+        assertEq(await W.beginBackupSearch(si, 50), null, 'begin: the wait limit runs out, null (search alongside)');
+        assert(Date.now() - waitStart >= 40 && Date.now() - waitStart < 500, 'begin: waited about the limit');
+        W.endBackupSearch(si, null);
+        assertEq(si.BackupSearch, second, 'end(null) changes nothing');
+        // The limit counts from the poll's arrival: a third poll queued behind a second waiter gets no extra time
+        W.endBackupSearch(si, second);
+        const a = await W.beginBackupSearch(si, 200);
+        const queued = [W.beginBackupSearch(si, 200), W.beginBackupSearch(si, 200)];
+        setTimeout(() => W.endBackupSearch(si, a), 150);
+        const queuedStart = Date.now();
+        const [b, c] = await Promise.all(queued);
+        assert(b && c === null, 'begin: of two waiters one runs after the end, the other runs out of time');
+        assert(Date.now() - queuedStart < 300, 'begin: the second waiter does not wait a full limit again');
+        W.endBackupSearch(si, b);
+        // A search running past BackupSearchStaleMs is taken over
+        si.BackupSearch = { startedAt: Date.now() - W.BackupSearchStaleMs, waiters: [] };
+        const takeover = await W.beginBackupSearch(si, 1000);
+        assert(takeover && si.BackupSearch === takeover, 'begin: a lost search (older than BackupSearchStaleMs) is taken over');
+    }
+    // A poll that arrives while a search runs longer than BackupSearchMaxWaitMs searches alongside it, without switching the kind
+    info = newTrackedStream();
+    info.LastPlayerReload = 0;
+    const longSearch = { startedAt: Date.now() - W.BackupSearchMaxWaitMs, waiters: [] };
+    info.BackupSearch = longSearch;
+    requestedSignedOut.length = 0;
+    logs.length = 0;
+    const waitStart = Date.now();
+    await W.processM3U8(variantUrl, nativeAds(9520), realFetch);
+    assert(Date.now() - waitStart < 1000, 'search running past the wait limit: the poll does not wait');
+    assert(requestedSignedOut.length > 0 && requestedSignedOut.every((v) => v === true), 'search running past the wait limit: no signed-in token (no switch)');
+    assertEq(info.SignedInBackupMode, false, 'search running past the wait limit: the kind stays');
+    assertEq(info.BackupSearch, longSearch, 'search running past the wait limit: the running search keeps its place');
+    info.BackupSearch = null;
+    await breakEnd(info, 9530);
+    // A poll that waited says so in the Blocking line
+    info = newTrackedStream();
+    info.LastPlayerReload = 0;
+    adTypes = new Set();
+    const shortSearch = { startedAt: Date.now(), waiters: [] };
+    info.BackupSearch = shortSearch;
+    setTimeout(() => W.endBackupSearch(info, shortSearch), 150);
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(9540), realFetch);
+    assert(logs.some((l) => /Blocking midroll ads \(autoplay\).*after waiting \d+ms for the previous search/.test(l)), 'a poll that waited for the previous search: logged in the Blocking line');
+    assertEq(info.BackupSearch, null, 'the waiting poll ended its own search');
+    // A win at once in an earlier break does not keep a kind in a later one (BackupLoginWonAtOnce reset at break start)
+    info.BackupLoginWonAtOnce = true;
+    await breakEnd(info, 9550);
+    await W.processM3U8(variantUrl, nativeAds(9560), realFetch);
+    assertEq(info.BackupLoginWonAtOnce, false, 'break start: an earlier win at once is forgotten');
+    await breakEnd(info, 9570);
     markSignedIn = false;
     W.SwitchBackupLogin = false;
+
+    section('cycle-rescued break with a long freeze reloads at its end (68.21.4, from ryanbr 68.5.52)');
+    // Field log #36 (v131): 34 all-stripped polls, then a clean backup; the teardown zeroed TotalAllStrippedPolls before
+    // cycleRescuedCleanly read it, so the break was called rescued cleanly and the end-of-break reload was skipped
+    for (const [polls, reloads] of [[34, true], [2, false]]) {
+        info = newTrackedStream();
+        info.LastPlayerReload = 0;
+        adTypes = new Set([...allSourceTypes, 'picture-by-picture']);
+        await W.processM3U8(variantUrl, nativeAds(9600), realFetch);
+        info.NumStrippedAdSegments = 34;// the test's ad segment URLs are already in AdSegmentCache from earlier sections
+        info.CycleRescuedThisBreak = true;
+        info.TotalAllStrippedPolls = polls;
+        info.EarlyReloadCount = 0;
+        logs.length = 0;
+        const before = breakEndReloads.length;
+        await breakEnd(info, 9610);
+        assertEq(breakEndReloads.length > before, reloads, polls + ' all-stripped polls: end-of-break reload ' + (reloads ? 'runs' : 'skipped'));
+        assertEq(logs.some((l) => l.includes('Cycle rescue handled the break cleanly')), !reloads, polls + ' all-stripped polls: cycle rescue line ' + (reloads ? 'not logged' : 'logged'));
+    }
 
     section('picture-by-picture fast path (68.16.2)');
     // Field log #36 (v117): every other type ad-laden, picture-by-picture clean, found after 6.6s / 7 tokens
@@ -2329,6 +2439,44 @@ section('vaft/version.json matches the scripts');
 section('vaft.user.js and vaft-ublock-origin.js in sync');
 const pairDifferences = findPairDifferences();
 assertDeepEq(pairDifferences, [], 'no code differences between the two formats');
+
+// The break teardown resets its counters; a reset field read on a later line of the teardown reads 0 (68.21.4: from
+// ryanbr 68.5.52, ryanbr/TwitchAdSolutions@6f14e0ae89f17945720fcb3333421cb9e612eccd, whose test this follows).
+section('break teardown reads no field after resetting it (68.21.4, from ryanbr 68.5.52)');
+for (const file of ['vaft.user.js', 'vaft-ublock-origin.js']) {
+    const lines = require('fs').readFileSync(require('path').join(__dirname, '..', 'vaft', file), 'utf8').split('\n');
+    const start = lines.findIndex((l) => l.includes('const hadStrippedSegments = streamInfo.NumStrippedAdSegments > 0;'));
+    let depth = 0;
+    let end = -1;
+    for (let i = start; start > 0 && i < lines.length; i++) {
+        const code = lines[i].replace(/\/\/.*$/, '').replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, '');
+        for (const c of code) {
+            depth += c === '{' ? 1 : c === '}' ? -1 : 0;
+        }
+        if (depth < 0) {
+            end = i;
+            break;
+        }
+    }
+    assert(start > 0 && end > start, '[' + file + '] the teardown block is found');
+    const resetAt = new Map();
+    const bad = [];
+    for (let i = start; i <= end; i++) {
+        const code = lines[i].replace(/\/\/.*$/, '');
+        const m = code.match(/^\s*streamInfo\.([A-Za-z]+) = (?:0|false|null|'')\s*;\s*$/);
+        if (m) {
+            if (!resetAt.has(m[1])) resetAt.set(m[1], i);
+            continue;
+        }
+        for (const [field, at] of resetAt) {
+            if (new RegExp('streamInfo\\.' + field + '\\b(?!\\s*=[^=])').test(code)) {
+                bad.push(field + ' reset at line ' + (at + 1) + ', read at line ' + (i + 1));
+            }
+        }
+    }
+    assert(resetAt.size >= 15 && resetAt.has('TotalAllStrippedPolls'), '[' + file + '] the teardown resets are found (' + resetAt.size + ')');
+    assertDeepEq(bad, [], '[' + file + '] no field is read after the teardown reset it (capture it beside hadStrippedSegments)');
+}
 
 // A worker option switched by localStorage on the main thread must be passed into the worker blob, or the switch
 // only changes the main thread's copy (68.21.0).

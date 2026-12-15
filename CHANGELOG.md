@@ -1,3 +1,11 @@
+## v68.21.3 (2026-12-15)
+
+### Fixed
+- **A stream no longer pauses in a background tab a few seconds after an ad break** (#61). Field log (v131, Chrome, midroll, default settings): the end-of-break reload was postponed as intended (68.21.2) and the stream played on in the background, then `Post-break video wedge … pause/play nudge` fired and the player stayed paused until the tab was shown again. That check looks for "audio running, video frozen" after a break, but Chrome stops decoding video in a background tab on purpose, so every background tab looked like a wedge; the play after the pause does not start a player in a background tab. The check now skips hidden ticks and drops its frame baseline, so the first visible tick does not compare the hidden span against zero new frames; picture-in-picture still counts as visible. The `Position jumped … starting drift correction` check is skipped in a hidden tab as well: stretched background timers made it fire about every minute and play the stream at 1.1x. Its first visible tick only takes a new baseline. Both from ryanbr 68.5.31 (ryanbr/TwitchAdSolutions@c70dc59d03f6d38e0e0c63dcec5891dd44be0373).
+
+### Tests
+- 1349 checks: the real buffer monitor tick by tick with a video that decodes frames only while visible: no wedge nudge and no reload in a hidden tab, the watch window and baseline after hidden ticks, no nudge on return, a real wedge still caught in a visible tab and in picture-in-picture, no drift correction in a hidden tab or on the first visible tick, a real jump still caught afterwards. Each change was checked by reverting it (5 reverts, each fails a test).
+
 ## v68.21.2 (2026-12-13)
 
 ### Fixed

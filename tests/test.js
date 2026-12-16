@@ -57,7 +57,7 @@ function workerTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
-        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
+        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
@@ -350,24 +350,34 @@ function workerTests(format) {
     assert(W.noteUntrackedPlaylist('https://v.example/g.m3u8', adList, t0) !== null, 'over the cap, ads are still reported');
     assertEq(W.noteUntrackedPlaylist('https://v.example/h.m3u8', adList, t0 + 1000), null, 'over the cap, one ad report per 30s overall');
 
+    // Fork (68.22.0, field report #65): a replay playlist under /vod/ carries stitched-ad markers but no ENDLIST
+    const liveUrl = 'https://video-weaver.example/v1/playlist/abc.m3u8';
+    const vodUrl = 'https://euw31.playlist.ttvnw.net/v1/vod/CpExampleVod.m3u8';
+    assertEq(W.isReplayPlaylist(liveUrl, adList), false, 'a live playlist is not a replay');
+    assertEq(W.isReplayPlaylist(vodUrl, adList), true, 'a /vod/ playlist without ENDLIST is a replay');
+    assertEq(W.isReplayPlaylist('not a url', adList + '\n#EXT-X-ENDLIST'), true, 'an ended playlist is a replay');
+    assertEq(W.isReplayPlaylist('https://v.example/vod-like.m3u8', adList), false, 'only a /vod/ path segment counts');
+    assertEq(W.noteUntrackedPlaylist(vodUrl, adList, t0), null, 'a replay playlist with ad markers is not logged as an untracked live stream');
+
     // Fork: player reload when an untracked playlist carries ads (68.11.0)
     section('planUntrackedAdReload');
-    assertEq(W.planUntrackedAdReload(cleanList, t0), null, 'no ad markers: nothing to do');
-    assertEq(W.planUntrackedAdReload('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nx.m3u8', t0), null, 'master playlists are ignored');
-    assertEq(W.planUntrackedAdReload(adList + '\n#EXT-X-ENDLIST', t0), null, 'ended/VOD playlists are ignored');
-    const firstReload = W.planUntrackedAdReload(adList, t0);
+    assertEq(W.planUntrackedAdReload(vodUrl, adList, t0), null, 'a replay playlist with ad markers asks for no reload (68.22.0)');
+    assertEq(W.planUntrackedAdReload(liveUrl, cleanList, t0), null, 'no ad markers: nothing to do');
+    assertEq(W.planUntrackedAdReload(liveUrl, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nx.m3u8', t0), null, 'master playlists are ignored');
+    assertEq(W.planUntrackedAdReload(liveUrl, adList + '\n#EXT-X-ENDLIST', t0), null, 'ended/VOD playlists are ignored');
+    const firstReload = W.planUntrackedAdReload(liveUrl, adList, t0);
     assert(firstReload && firstReload.reload === true && firstReload.log.includes('(1/2 in 10 minutes)'), 'ads in an untracked live playlist ask for a player reload');
-    assertEq(W.planUntrackedAdReload(adList, t0 + 2000), null, 'the next polls within 30s do not ask again');
-    const secondReload = W.planUntrackedAdReload(adList, t0 + 31000);
+    assertEq(W.planUntrackedAdReload(liveUrl, adList, t0 + 2000), null, 'the next polls within 30s do not ask again');
+    const secondReload = W.planUntrackedAdReload(liveUrl, adList, t0 + 31000);
     assert(secondReload && secondReload.reload === true && secondReload.log.includes('(2/2'), 'a second reload is allowed after 30s');
-    const gaveUp = W.planUntrackedAdReload(adList, t0 + 62000);
+    const gaveUp = W.planUntrackedAdReload(liveUrl, adList, t0 + 62000);
     assert(gaveUp && gaveUp.reload === false && gaveUp.log.includes('giving up'), 'after two reloads in 10 minutes it gives up and says so');
-    assertEq(W.planUntrackedAdReload(adList, t0 + 93000), null, 'the giving-up line is logged once, not on every poll');
-    const afterWindow = W.planUntrackedAdReload(adList, t0 + 31000 + 600001);
+    assertEq(W.planUntrackedAdReload(liveUrl, adList, t0 + 93000), null, 'the giving-up line is logged once, not on every poll');
+    const afterWindow = W.planUntrackedAdReload(liveUrl, adList, t0 + 31000 + 600001);
     assert(afterWindow && afterWindow.reload === true && afterWindow.log.includes('(1/2'), 'the budget is back once the reloads are older than 10 minutes');
     W.UntrackedReload = false;
     W.UntrackedAdReloads.length = 0;
-    assertEq(W.planUntrackedAdReload(adList, t0), null, 'opt-out disables the reload');
+    assertEq(W.planUntrackedAdReload(liveUrl, adList, t0), null, 'opt-out disables the reload');
     W.UntrackedReload = true;
     // processM3U8 itself: an unknown playlist with ads is passed through and the worker asks for the reload.
     // The untracked branch has no await, so its effects are visible right after the call.
@@ -381,6 +391,8 @@ function workerTests(format) {
     W.UntrackedAdReloads.length = 0;
     W.processM3U8('https://v.example/unknown-clean.m3u8', cleanList, null);
     assertEq(workerMessages.length, 0, 'an unknown playlist without ads triggers no reload');
+    W.processM3U8('https://euw31.playlist.ttvnw.net/v1/vod/CpExampleVod.m3u8', adList, null);
+    assertEq(workerMessages.length, 0, 'a replay playlist with ad markers triggers no reload (68.22.0)');
 
     // Fork: a paused player keeps its stream registered (68.11.0)
     section('pruneStreamInfos');
@@ -497,13 +509,47 @@ async function mainTests(format) {
     const serializedNames = [...blobSource.matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map((m) => m[1]);
     assert(serializedNames.length >= 20, 'finds the functions serialized into the worker blob (' + serializedNames.length + ')');
     assertDeepEq(serializedNames.filter((name) => !format.hasDeclaration(name)), [], 'every function serialized into the worker blob is declared');
-    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup']) {
+    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup']) {
         assert(serializedNames.includes(name), name + ' is serialized into the worker blob');
     }
     const injectedOptions = [...blobSource.matchAll(/^\s*(\w+) = \$\{(\w+)\};/gm)];
     assert(injectedOptions.length >= 10, 'finds the options injected into the worker blob (' + injectedOptions.length + ')');
     assertDeepEq(injectedOptions.filter((m) => m[1] !== m[2] || !optionsSource.includes('scope.' + m[1] + ' = ')).map((m) => m[0].trim()), [], 'every injected option is declared in declareOptions under the same name');
     assert(injectedOptions.some((m) => m[1] === 'UntrackedReload'), 'UntrackedReload is injected into the worker blob');
+
+    // Fork (68.22.0, ported from ryanbr 68.5.20/68.5.141, ryanbr/TwitchAdSolutions#265; field report #65): replay ad requests
+    section('shouldBlockVodAdRequest');
+    const vodLogs = [];
+    const page = { hostname: 'www.twitch.tv', pathname: '/videos/2345678901', search: '', href: 'https://www.twitch.tv/videos/2345678901' };
+    const vod = format.loadMain(['VodAdRequestHosts', 'vodAdBlockState', 'isReplayPage', 'shouldBlockVodAdRequest'], {
+        console: { log: (m) => vodLogs.push(String(m)) },
+        document: { location: page }
+    });
+    const adUrl = 'https://edge.ads.twitch.tv/ads?bp=midroll&rt=vast';
+    assertEq(vod.shouldBlockVodAdRequest(adUrl, 'fetch'), true, 'a replay page blocks the ad server request');
+    assert(vodLogs.length === 1 && vodLogs[0].includes('Blocked replay (VOD) ad request (fetch) #1 — edge.ads.twitch.tv'), 'the first block is logged');
+    assertEq(vod.shouldBlockVodAdRequest('https://aax.amazon-adsystem.com/e/x', 'xhr'), true, 'amazon-adsystem.com is blocked too');
+    assertEq(vod.shouldBlockVodAdRequest({ url: adUrl }, 'fetch'), true, 'a Request object is read by its url');
+    assertEq(vod.shouldBlockVodAdRequest('https://gql.twitch.tv/gql', 'fetch'), false, 'other requests pass');
+    assertEq(vod.shouldBlockVodAdRequest('https://example.com/t?r=edge.ads.twitch.tv', 'fetch'), false, 'the host must match, not a substring');
+    assertEq(vod.shouldBlockVodAdRequest('https://edge.ads.twitch.tv.example.com/a', 'fetch'), false, 'a look-alike host passes');
+    assertEq(vodLogs.length, 1, 'later blocks are logged every 10th time only');
+    page.pathname = '/somechannel/v/2345678901';
+    assertEq(vod.shouldBlockVodAdRequest(adUrl, 'fetch'), true, 'the /<channel>/v/<id> replay path is a replay page');
+    page.pathname = '/somechannel';
+    assertEq(vod.shouldBlockVodAdRequest(adUrl, 'fetch'), false, 'a live channel page is never touched');
+    page.pathname = '/videos';
+    assertEq(vod.shouldBlockVodAdRequest(adUrl, 'fetch'), false, 'the video list is not a replay');
+    Object.assign(page, { hostname: 'player.twitch.tv', pathname: '/', search: '?video=v2345678901&parent=example.com' });
+    assertEq(vod.shouldBlockVodAdRequest(adUrl, 'fetch'), true, 'the embedded player showing a replay blocks it');
+    page.search = '?channel=somechannel&parent=example.com';
+    assertEq(vod.shouldBlockVodAdRequest(adUrl, 'fetch'), false, 'the embedded player showing a live channel does not');
+    Object.assign(page, { hostname: 'www.twitch.tv', pathname: '/videos/2345678901', search: '' });
+    vod.vodAdBlockState.enabled = false;
+    assertEq(vod.shouldBlockVodAdRequest(adUrl, 'fetch'), false, 'opt-out disables it');
+    assert(format.declarationSource('hookFetch').includes("shouldBlockVodAdRequest(url, 'fetch')"), 'the window fetch hook asks shouldBlockVodAdRequest');
+    const xhrHook = format.source().split('XMLHttpRequest.prototype.open = maskAsNative(')[1].split("}, 'open');")[0];
+    assert(/if \(shouldBlockVodAdRequest\(url, 'xhr'\)\) \{[^}]*arguments\[1\] = 'https:\/\/blocked-vod-ad\.invalid\/';/.test(xhrHook), 'the XHR hook sends a blocked replay ad request to an unresolvable host');
 
     // Fork: reload kinds that replace a healthy player (68.11.0)
     section('isRecoveryReloadKind');
@@ -1276,7 +1322,7 @@ async function mainTests(format) {
 async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
-        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'noteUntrackedPlaylist',
+        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];

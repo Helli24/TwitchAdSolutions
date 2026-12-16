@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.21.4
+// @version      68.22.0
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,8 +47,8 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 133;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.21.4';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 134;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.22.0';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -319,6 +319,35 @@
             + ' | this type so far: ' + c.noBreak + ' unseen, ' + c.inBreak + ' during breaks'
             + (n === 1 ? ' (client-side insertion, not blockable via m3u8)' : ''));
     }
+    // Fork (68.22.0, ported from ryanbr 68.5.20 and 68.5.141, ryanbr/TwitchAdSolutions#265 by qrospars; field report #65):
+    // replays (VODs) bypass every ad mechanism here. Their playlist comes from usher /vod/, not /channel/hls/, so
+    // processM3U8 never tracks it. Replay ads are client-side: the page requests them from the hosts below. On a replay
+    // page (/videos/<id>, /<channel>/v/<id>, or the embedded player.twitch.tv/?video=v<id>) the fetch and XHR hooks fail
+    // those requests like a network block, and the player continues with the video. Live pages are never touched: the
+    // page test runs first. Twitch is a single-page app, so the page is checked per request. Opt-out:
+    // twitchAdSolutions_disableVodAdBlock=true. Main thread only.
+    const VodAdRequestHosts = [/(^|\.)edge\.ads\.twitch\.tv$/, /(^|\.)amazon-adsystem\.com$/];
+    const vodAdBlockState = { enabled: true, count: 0 };
+    function isReplayPage(loc) {
+        return /^\/(videos\/\d+|[^/]+\/v\/\d+)/.test(loc.pathname)
+            || (loc.hostname === 'player.twitch.tv' && /[?&]video=v?\d+/.test(loc.search));
+    }
+    function shouldBlockVodAdRequest(url, transport) {
+        if (!vodAdBlockState.enabled || !isReplayPage(document.location)) return false;
+        let host = '';
+        try {
+            const raw = url && typeof url === 'object' && typeof url.url === 'string' ? url.url : String(url);
+            host = new URL(raw, document.location.href).hostname.toLowerCase();
+        } catch {
+            return false;
+        }
+        if (!VodAdRequestHosts.some((re) => re.test(host))) return false;
+        const n = ++vodAdBlockState.count;
+        if (n === 1 || n % 10 === 0) {
+            console.log('[AD DEBUG] Blocked replay (VOD) ad request (' + transport + ') #' + n + ' — ' + host);
+        }
+        return true;
+    }
     let isActivelyStrippingAds = false;
     let localStorageHookFailed = false;
     const twitchWorkers = [];
@@ -448,6 +477,7 @@
                     ${shiftMediaSequence.toString()}
                     ${alignReturnFromBackup.toString()}
                     ${describeRequestUrl.toString()}
+                    ${isReplayPlaylist.toString()}
                     ${noteUntrackedPlaylist.toString()}
                     ${planUntrackedAdReload.toString()}
                     ${warmBackupSession.toString()}
@@ -1463,10 +1493,10 @@
     // got its variant URLs from a master playlist vaft never parsed (usher URL not matched, or the
     // master fetched outside the hooked worker). Returns a log line or null: the first sighting of
     // each URL (max 5 URLs per worker), then at most every 30s per URL while it carries ad markers.
-    // VOD playlists (never tracked, no stitched ads) are ignored. Worker-serialized.
+    // Replay (VOD) playlists are ignored (isReplayPlaylist). Worker-serialized.
     function noteUntrackedPlaylist(url, textStr, now) {
         if (!textStr || !textStr.includes('#EXTINF')) return null;
-        if (textStr.includes('#EXT-X-ENDLIST') || textStr.includes('#EXT-X-PLAYLIST-TYPE:VOD')) return null;
+        if (isReplayPlaylist(url, textStr)) return null;
         const described = describeRequestUrl(url) || 'unparsable URL';
         const signifiers = AdSignifiers.filter((s) => s && textStr.includes(s));
         let entry = UntrackedPlaylists[described];
@@ -1491,9 +1521,9 @@
     // Limits: one reload per 30s and two per 10 minutes; after that one "giving up" line per 10 minutes.
     // Returns null (nothing to do) or { reload, log }. Opt-out: twitchAdSolutions_untrackedReload=false.
     // Worker-serialized.
-    function planUntrackedAdReload(textStr, now) {
+    function planUntrackedAdReload(url, textStr, now) {
         if (!UntrackedReload || !textStr || !textStr.includes('#EXTINF')) return null;
-        if (textStr.includes('#EXT-X-ENDLIST') || textStr.includes('#EXT-X-PLAYLIST-TYPE:VOD')) return null;
+        if (isReplayPlaylist(url, textStr)) return null;
         if (!AdSignifiers.some((s) => s && textStr.includes(s))) return null;
         while (UntrackedAdReloads.length > 0 && now - UntrackedAdReloads[0] > 600000) {
             UntrackedAdReloads.shift();
@@ -1506,6 +1536,19 @@
         }
         UntrackedAdReloads.push(now);
         return { reload: true, log: '[AD DEBUG] Untracked playlist carries ads — reloading the player so the stream is registered again (' + UntrackedAdReloads.length + '/2 in 10 minutes). Opt-out: twitchAdSolutions_untrackedReload=false' };
+    }
+    // A replay (VOD) media playlist: an ended or VOD-typed playlist, or (68.22.0, field report #65) one under a /vod/ path.
+    // Replay playlists of a stream that is still live carry neither tag, and the field logs of #65 show stitched-ad markers in
+    // one (signed in); vaft never tracks a replay (hookWorkerFetch only parses /channel/hls/ masters), so the
+    // untracked-playlist reload restarted the replay without blocking anything. Replay ads are client-side
+    // (shouldBlockVodAdRequest). Worker-serialized.
+    function isReplayPlaylist(url, textStr) {
+        if (textStr.includes('#EXT-X-ENDLIST') || textStr.includes('#EXT-X-PLAYLIST-TYPE:VOD')) return true;
+        try {
+            return /\/vod\//.test(new URL(url).pathname);
+        } catch {
+            return false;
+        }
     }
     // Ad watchdog: host + path of a request URL, without query/fragment (tokens live there), path cut to
     // 60 chars (segment paths are long opaque tokens). null for anything that is not an absolute URL.
@@ -1670,7 +1713,7 @@
             if (untrackedLog) {
                 console.log(untrackedLog);
             }
-            const untrackedReload = planUntrackedAdReload(textStr, Date.now());
+            const untrackedReload = planUntrackedAdReload(url, textStr, Date.now());
             if (untrackedReload) {
                 console.log(untrackedReload.log);
                 if (untrackedReload.reload) {
@@ -4608,6 +4651,10 @@
                     countCsaiRequest(csaiType, 'fetch');
                 }
             }
+            // After the CSAI counter on purpose, so a replay page still reports its tally (68.22.0)
+            if (shouldBlockVodAdRequest(url, 'fetch')) {
+                return Promise.reject(new TypeError('Failed to fetch'));
+            }
             return realFetch.apply(this, arguments);
         }, 'fetch');
     }
@@ -4781,6 +4828,10 @@
             playerErrorState.enabled = false;
             console.log('[AD DEBUG] Player error recovery disabled via localStorage — no reload when Twitch shows an error after a vaft reload');
         }
+        if (localStorage.getItem('twitchAdSolutions_disableVodAdBlock') === 'true') {
+            vodAdBlockState.enabled = false;
+            console.log('[AD DEBUG] Replay (VOD) ad blocking disabled via localStorage');
+        }
         const lsUntrackedReload = localStorage.getItem('twitchAdSolutions_untrackedReload');
         if (lsUntrackedReload === 'false') {
             UntrackedReload = false;
@@ -4950,6 +5001,10 @@
         if (typeof url === 'string' && url.includes('edge.ads.twitch.tv')) {
             const csaiType = url.includes('bp=midroll') ? 'midroll' : url.includes('bp=preroll') ? 'preroll' : 'unknown';
             countCsaiRequest(csaiType, 'xhr');
+        }
+        if (shouldBlockVodAdRequest(url, 'xhr')) {
+            // .invalid never resolves, so the request fails with an ordinary network error (68.22.0)
+            arguments[1] = 'https://blocked-vod-ad.invalid/';
         }
         return realXHROpen.apply(this, arguments);
     }, 'open');

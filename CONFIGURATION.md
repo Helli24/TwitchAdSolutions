@@ -35,7 +35,8 @@ Object.keys(localStorage).filter(k => k.startsWith('twitchAdSolutions_')).forEac
 |---|---|---|
 | `twitchAdSolutions_alignBackupSequence` | `true` | Renumber backup playlists onto the live numbering at the switch, and the live stream onto the numbering the player got when it returns from a backup. *Fork.* |
 | `twitchAdSolutions_unhookedPageReload` | `true` | Allow the one-time page reload when vaft missed Twitch's video worker. *Fork.* |
-| `twitchAdSolutions_untrackedReload` | `true` | Reload the player (at most twice per 10 minutes) when an ad shows up in a playlist vaft does not track. *Fork.* |
+| `twitchAdSolutions_untrackedReload` | `true` | Reload the player (at most twice per 10 minutes) when an ad shows up in a live playlist vaft does not track. Replays are left alone (68.22.0). *Fork.* |
+| `twitchAdSolutions_disableVodAdBlock` | not set | `true` stops blocking ad requests on replays (VODs), including Twitch's embedded player showing a replay. Live streams are not affected. *From ryanbr (68.5.20, 68.5.141).* |
 | `twitchAdSolutions_sitePs4Backup` | `true` | On the ad when opening a channel (or within 90 s of it), first try the PlayStation stream (`site` on platform `ps4`, full quality). Not used for mid-stream ads. *Fork, from ryanbr.* |
 | `twitchAdSolutions_androidBackups` | `true` | Test: also request the stream as Twitch's Android app (`site-android` in full quality right after the 360p backup, `picture-by-picture-android` last). *Fork, idea from Purple AdBlock.* |
 | `twitchAdSolutions_warmBackup` | `false` | Test: keep a 360p backup stream warm in the background (playlist only, every 30 s), so it may already be ad-free when an ad break starts mid-stream. *Fork.* |

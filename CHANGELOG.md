@@ -1,3 +1,14 @@
+## v68.22.0 (2026-12-17)
+
+### Added
+- **Ads in replays (VODs) are blocked** (#65). Field logs (v133, Firefox, a replay): ads played every few minutes. This fork had no replay handling at all: it is based on ryanbr 68.5.7, and replay ad blocking came to ryanbr's vaft in 68.5.20. A replay's playlist never goes through vaft's live-stream path, and the ad is requested by the page from Twitch's ad server (the `CSAI ad request … with NO break detected` lines). On a replay page (`/videos/<id>`, `/<channel>/v/<id>`, or Twitch's embedded player showing a replay, `player.twitch.tv/?video=v<id>`) these requests (`edge.ads.twitch.tv`, `amazon-adsystem.com`) now fail like a network block, and the player continues with the video. Live pages are never touched. Log line: `Blocked replay (VOD) ad request (fetch) #1 — edge.ads.twitch.tv` (the first one, then every 10th). Set `twitchAdSolutions_disableVodAdBlock` to `true` to turn it off. Ported from ryanbr 68.5.20 and 68.5.141 (ryanbr/TwitchAdSolutions#265 by qrospars, embedded replays from ryanbr/TwitchAdSolutions@bae50610be611abb8dea549efe8cb423cf015ca2); TTV-AB blocks these requests too.
+
+### Fixed
+- **No more player reload and skip on replays** (#65). A replay playlist of a stream that is still live has no end tag, and in the field logs it carried Twitch's ad markers, so vaft took it for an untracked live stream and reloaded the player (`Untracked playlist carries ads — reloading the player`, 68.11.0). A replay can never be tracked, so the reload only restarted it, and the seek to the live edge after it skipped 6-8 s of the replay. Playlists under a `/vod/` path now count as replays and are left alone, like ended playlists before.
+
+### Tests
+- 1465 checks: replay pages (both paths and the embedded player), live and list pages, both ad hosts, look-alike hosts and URLs, a `Request` object, the log rate, the opt-out, both hooks, and a `/vod/` playlist with ad markers that is neither logged as untracked nor reloaded. Each change was checked by reverting it (15 reverts, each fails a test).
+
 ## v68.21.4 (2026-12-15)
 
 ### Fixed

@@ -87,6 +87,10 @@ function loadFormat(format) {
         declarationSource(name) {
             return pick(declarations, [name], format.name);
         },
+        // Whole source text (for checks on top-level statements that are no declaration, e.g. the XHR hook)
+        source() {
+            return source;
+        },
         hasDeclaration(name) {
             return declarations.has(name);
         },

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.23.0
+// @version      68.23.1
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,8 +47,8 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 135;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.23.0';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 136;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.23.1';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -1629,7 +1629,8 @@
     async function swapReplayAdPlaylists(videoId, masterText, realFetch) {
         if (!ReplayDvrPlaylists || !videoId || !masterText.includes('/v1/vod/')) return masterText;
         const withTimeout = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
-        const ids = [...masterText.matchAll(/^#EXT-X-STREAM-INF[^\n]*STABLE-VARIANT-ID="([^"]+)"[^\n]*\r?\n[^\n]*\/v1\/vod\//gm)].map((m) => m[1]);
+        const variants = [...masterText.matchAll(/^(#EXT-X-STREAM-INF[^\n]*STABLE-VARIANT-ID="([^"]+)"[^\n]*)\r?\n[^\n]*\/v1\/vod\//gm)].map((m) => ({ id: m[2], source: m[1].includes('IVS-VARIANT-SOURCE="source"') }));
+        const ids = variants.map((v) => v.id);
         let reason = '';
         try {
             let base = ReplayDvrBases[videoId];
@@ -1651,12 +1652,18 @@
             }
             const replacements = {};
             if (base) {
-                const checks = await Promise.all(ids.map(async (id) => {
-                    const candidate = base + '/' + id + '/index-dvr.m3u8';
-                    const response = await withTimeout(realFetch(candidate).catch(() => null), 4000);
-                    if (!response || response.status !== 200) return null;
-                    const text = await response.text().catch(() => '');
-                    return text.includes('#EXTINF') ? [id, candidate] : null;
+                // 68.23.1 (#67): the source quality is archived in the folder 'chunked', not under its variant name
+                // (field log: '4 of 5 qualities'); it is tried second, for the source variant only.
+                const checks = await Promise.all(variants.map(async (variant) => {
+                    const folders = variant.source && variant.id !== 'chunked' ? [variant.id, 'chunked'] : [variant.id];
+                    for (const folder of folders) {
+                        const candidate = base + '/' + folder + '/index-dvr.m3u8';
+                        const response = await withTimeout(realFetch(candidate).catch(() => null), 4000);
+                        if (!response || response.status !== 200) continue;
+                        const text = await response.text().catch(() => '');
+                        if (text.includes('#EXTINF')) return [variant.id, candidate];
+                    }
+                    return null;
                 }));
                 for (const check of checks) {
                     if (check) replacements[check[0]] = check[1];

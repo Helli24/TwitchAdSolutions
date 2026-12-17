@@ -2512,6 +2512,25 @@ async function replayDvrTests(format) {
     missing = new Set();
     const htmlFetch = async (url) => ({ status: 200, text: async () => '<html>not a playlist</html>' });
     assertEq(await W.swapReplayAdPlaylists('223', stitchedMaster, htmlFetch), stitchedMaster, 'a plain file without segments is not used');
+    // 68.23.1: the source quality is archived under 'chunked' (field log #67: 4 of 5 qualities)
+    const sourceMaster = ['#EXTM3U',
+        variant('1080p60', '1920x1080', 'https://euc13.playlist.ttvnw.net/v1/vod/CrQIsrc.m3u8').replace('IVS-VARIANT-SOURCE="transcode"', 'IVS-VARIANT-SOURCE="source"'),
+        variant('720p60', '1280x720', 'https://euc13.playlist.ttvnw.net/v1/vod/CrIItwo.m3u8')].join('\n');
+    gqlAnswer = () => ({ status: 200, json: async () => ({ data: { video: { seekPreviewsURL: 'https://cdn.example/s/storyboards/500-info.json' } } }) });
+    missing = new Set(['https://cdn.example/s/1080p60/index-dvr.m3u8', 'https://cdn.example/s/720p60/index-dvr.m3u8']);
+    fetched = [];
+    logs.length = 0;
+    out = await W.swapReplayAdPlaylists('500', sourceMaster, cdnFetch);
+    assert(out.includes('STABLE-VARIANT-ID="1080p60"') && out.includes('https://cdn.example/s/chunked/index-dvr.m3u8'), 'the source variant falls back to the chunked folder');
+    assert(!out.includes('STABLE-VARIANT-ID="720p60"'), 'a transcoded variant without a plain file is still left out');
+    assert(!fetched.includes('https://cdn.example/s/chunked/index-dvr.m3u8') || fetched.filter((u) => u.endsWith('/chunked/index-dvr.m3u8')).length === 1, 'chunked is tried once');
+    assert(fetched.indexOf('https://cdn.example/s/1080p60/index-dvr.m3u8') < fetched.indexOf('https://cdn.example/s/chunked/index-dvr.m3u8'), 'the variant name is tried first');
+    assertEq(fetched.length, 3, 'chunked is tried for the source variant only');
+    assert(logs.some((l) => l.includes('Replay 500:') && l.includes('(1 of 2 qualities, 1 without a plain file left out')), 'logged as 1 of 2');
+    missing = new Set();
+    fetched = [];
+    out = await W.swapReplayAdPlaylists('500', sourceMaster, cdnFetch);
+    assert(out.includes('https://cdn.example/s/1080p60/index-dvr.m3u8') && !fetched.some((u) => u.includes('/chunked/')), 'a source file under its own name is used without trying chunked');
     gqlAnswer = () => { throw new Error('boom'); };
     assertEq(await W.swapReplayAdPlaylists('333', stitchedMaster, cdnFetch), stitchedMaster, 'a failing GQL request leaves the master unchanged');
     gqlAnswer = () => ({ status: 200, json: async () => ({ data: { video: { seekPreviewsURL: storyboard } } }) });

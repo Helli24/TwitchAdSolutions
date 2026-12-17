@@ -1,3 +1,11 @@
+## v68.23.1 (2026-12-17)
+
+### Fixed
+- **Replays keep their best quality** (`replayDvrPlaylists`, #67). Field log (v135): on one replay the swap to the plain replay files found 4 of 5 qualities and left one out (`4 of 5 qualities, 1 without a plain file left out`). Twitch stores the original quality (`IVS-VARIANT-SOURCE="source"`) of a replay in the folder `chunked`, not under its quality name. For that variant vaft now tries `chunked` after its name; other qualities are checked as before.
+
+### Tests
+- 1571 checks: a source variant found only under `chunked`, a source variant found under its name (no extra request), and a transcoded variant without a plain file (no `chunked` request, still left out). Each change was checked by reverting it (5 reverts, each fails a test).
+
 ## v68.23.0 (2026-12-17)
 
 ### Fixed

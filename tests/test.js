@@ -2418,12 +2418,140 @@ async function backupTests(format) {
     await breakEnd(info, 15010);
 }
 
+// ============================================================
+// Fork 68.23.0 (#67): replays whose master lists Twitch's ad-stitched /v1/vod/ playlists play the plain
+// index-dvr.m3u8 files of the same replay. Masters are shaped like the field report's (variant tokens shortened).
+// ============================================================
+async function replayDvrTests(format) {
+    const W = format.loadWorker([
+        'describeRequestUrl', 'isReplayPlaylist', 'getReplayMasterVideoId', 'getReplayDvrBase', 'rewriteReplayMaster', 'swapReplayAdPlaylists', 'hookWorkerFetch'
+    ]);
+    const logs = [];
+    W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
+    Object.assign(W, { Response, Blob, atob });
+
+    section('getReplayMasterVideoId');
+    assertEq(W.getReplayMasterVideoId('https://usher.ttvnw.net/vod/v2/2948113516.m3u8?acmb=x&sig=y'), '2948113516', 'the v2 replay master gives its video id');
+    assertEq(W.getReplayMasterVideoId('https://usher.ttvnw.net/vod/2948113516.m3u8?sig=y'), '2948113516', 'the older replay master path too');
+    assertEq(W.getReplayMasterVideoId('https://usher.ttvnw.net/vod/v2948113516.m3u8'), '2948113516', 'a v-prefixed id is read without the v');
+    assertEq(W.getReplayMasterVideoId('https://usher.ttvnw.net/api/channel/hls/somechannel.m3u8?sig=y'), null, 'a live master is not a replay master');
+    assertEq(W.getReplayMasterVideoId('https://usher.ttvnw.net/api/v2/channel/hls/somechannel.m3u8?sig=y'), null, 'a v2 live master is not a replay master');
+    assertEq(W.getReplayMasterVideoId('https://usher.ttvnw.net/api/channel/hls/12345678.m3u8?sig=y'), null, 'a live master of a channel named with digits only is not a replay master');
+    assertEq(W.getReplayMasterVideoId('https://euc13.playlist.ttvnw.net/v1/vod/CrQIabc.m3u8'), null, 'a replay media playlist is not a master');
+    assertEq(W.getReplayMasterVideoId('https://usher.ttvnw.net.example.com/vod/v2/1.m3u8'), null, 'a look-alike host is not usher');
+    assertEq(W.getReplayMasterVideoId('not a url'), null, 'an unparsable URL gives null');
+
+    section('getReplayDvrBase');
+    const folder = '69e8225b22efca7b0988_lenagol0vach_317366679381_1796317756';
+    assertEq(W.getReplayDvrBase('https://dgeft87wbj63p.cloudfront.net/' + folder + '/storyboards/2948113516-info.json'), 'https://dgeft87wbj63p.cloudfront.net/' + folder, 'the folder in front of storyboards');
+    assertEq(W.getReplayDvrBase('https://cdn.example/a/b/storyboards/1-info.json'), 'https://cdn.example/a/b', 'a deeper folder is kept whole');
+    assertEq(W.getReplayDvrBase('https://cdn.example/storyboards/1-info.json'), null, 'no folder in front of storyboards');
+    assertEq(W.getReplayDvrBase('https://cdn.example/a/thumb.jpg'), null, 'no storyboards segment');
+    assertEq(W.getReplayDvrBase('http://cdn.example/a/storyboards/1.json'), null, 'plain http is not used');
+    assertEq(W.getReplayDvrBase(null), null, 'a missing URL gives null');
+
+    const variant = (id, res, url) => '#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=' + res + ',FRAME-RATE=30.000,STABLE-VARIANT-ID="' + id + '",IVS-NAME="' + id + '",IVS-VARIANT-SOURCE="transcode"\n' + url;
+    const stitchedMaster = ['#EXTM3U', '#EXT-X-SESSION-DATA:DATA-ID="MANIFEST-NODE-TYPE",VALUE="weaver_cluster"',
+        variant('1080p60', '1920x1080', 'https://euc13.playlist.ttvnw.net/v1/vod/CrQIone.m3u8'),
+        variant('720p60', '1280x720', 'https://euc13.playlist.ttvnw.net/v1/vod/CrIItwo.m3u8'),
+        variant('360p30', '640x360', 'https://euc13.playlist.ttvnw.net/v1/vod/CrEIthree.m3u8')].join('\n');
+    const base = 'https://dgeft87wbj63p.cloudfront.net/' + folder;
+    const plainMaster = ['#EXTM3U', variant('1080p60', '1920x1080', base + '/1080p60/index-dvr.m3u8')].join('\n');
+
+    section('rewriteReplayMaster');
+    let result = W.rewriteReplayMaster(stitchedMaster, { '1080p60': base + '/1080p60/index-dvr.m3u8', '720p60': base + '/720p60/index-dvr.m3u8' });
+    assertEq(result.swapped, 2, 'two variants swapped');
+    assertEq(result.dropped, 1, 'the variant without a plain file is dropped');
+    assert(!result.text.includes('/v1/vod/'), 'no ad-stitched playlist is left in the master');
+    assert(result.text.includes('STABLE-VARIANT-ID="720p60"') && result.text.includes(base + '/720p60/index-dvr.m3u8'), 'a swapped variant keeps its STREAM-INF line');
+    assert(!result.text.includes('STABLE-VARIANT-ID="360p30"'), 'the dropped variant loses its STREAM-INF line too');
+    assert(result.text.includes('MANIFEST-NODE-TYPE'), 'other lines stay');
+    assertEq(W.rewriteReplayMaster(plainMaster, {}).text, plainMaster, 'a master without /v1/vod/ variants is unchanged');
+
+    section('isReplayPlaylist (68.23.0)');
+    assertEq(W.isReplayPlaylist(base + '/1080p60/index-dvr.m3u8', '#EXTM3U\n#EXTINF:10.000,\n0.ts'), true, 'a plain replay file without end tag is a replay');
+    assertEq(W.isReplayPlaylist('https://video-weaver.example/v1/playlist/index-dvr-like.m3u8', '#EXTM3U\n#EXTINF:2.000,live\n0.ts'), false, 'a live playlist is not');
+
+    section('swapReplayAdPlaylists');
+    const storyboard = base + '/storyboards/2948113516-info.json';
+    let gqlCalls = [];
+    let gqlAnswer = () => ({ status: 200, json: async () => ({ data: { video: { seekPreviewsURL: storyboard } } }) });
+    W.gqlRequest = async (body) => { gqlCalls.push(body); return gqlAnswer(); };
+    let fetched = [];
+    let missing = new Set();
+    const cdnFetch = async (url) => {
+        fetched.push(url);
+        if (missing.has(url)) return { status: 403, text: async () => '#EXTM3U\n#EXTINF:10.000,\n0.ts' };// a refusal is not used, whatever its body
+        return { status: 200, text: async () => '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:10.000,\n0.ts' };
+    };
+    missing.add(base + '/360p30/index-dvr.m3u8');
+    let out = await W.swapReplayAdPlaylists('2948113516', stitchedMaster, cdnFetch);
+    assert(!out.includes('/v1/vod/'), 'the ad-stitched variants are gone');
+    assert(out.includes(base + '/1080p60/index-dvr.m3u8') && out.includes(base + '/720p60/index-dvr.m3u8'), 'the plain replay files are used');
+    assertEq(gqlCalls.length, 1, 'one GQL request');
+    assert(gqlCalls[0].query.includes('video(id: "2948113516")') && gqlCalls[0].query.includes('seekPreviewsURL'), 'the GQL request asks for the replay\'s seek-preview URL');
+    assertEq(fetched.length, 3, 'each plain file is checked once');
+    assert(logs.some((l) => l.includes('Replay 2948113516: Twitch served ad-stitched playlists (/v1/vod/) — playing the plain replay files instead (2 of 3 qualities, 1 without a plain file left out, dgeft87wbj63p.cloudfront.net)')), 'the swap is logged');
+    gqlCalls = [];
+    out = await W.swapReplayAdPlaylists('2948113516', stitchedMaster, cdnFetch);
+    assertEq(gqlCalls.length, 0, 'the folder of a replay is asked for once per worker');
+    assert(!out.includes('/v1/vod/'), 'a master fetched again is swapped too');
+    gqlCalls = [];
+    fetched = [];
+    assertEq(await W.swapReplayAdPlaylists('2948113516', plainMaster, cdnFetch), plainMaster, 'a plain master is returned unchanged');
+    assertEq(gqlCalls.length + fetched.length, 0, 'and costs no request');
+    // Nothing usable: the master stays as Twitch sent it
+    logs.length = 0;
+    gqlAnswer = () => ({ status: 200, json: async () => ({ data: { video: { seekPreviewsURL: null } } }) });
+    assertEq(await W.swapReplayAdPlaylists('111', stitchedMaster, cdnFetch), stitchedMaster, 'no seek-preview URL: the master is unchanged');
+    assert(logs.some((l) => l.includes('Replay 111:') && l.includes('no seek-preview URL') && l.includes('NOT blocked')), 'and the log says the ads are not blocked');
+    gqlAnswer = () => ({ status: 200, json: async () => ({ data: { video: { seekPreviewsURL: 'https://cdn.example/f/storyboards/222-info.json' } } }) });
+    missing = new Set(['https://cdn.example/f/1080p60/index-dvr.m3u8', 'https://cdn.example/f/720p60/index-dvr.m3u8', 'https://cdn.example/f/360p30/index-dvr.m3u8']);
+    assertEq(await W.swapReplayAdPlaylists('222', stitchedMaster, cdnFetch), stitchedMaster, 'no plain file answers: the master is unchanged');
+    assert(logs.some((l) => l.includes('Replay 222:') && l.includes('no plain replay file answered (cdn.example)')), 'and logged with the host');
+    missing = new Set();
+    const htmlFetch = async (url) => ({ status: 200, text: async () => '<html>not a playlist</html>' });
+    assertEq(await W.swapReplayAdPlaylists('223', stitchedMaster, htmlFetch), stitchedMaster, 'a plain file without segments is not used');
+    gqlAnswer = () => { throw new Error('boom'); };
+    assertEq(await W.swapReplayAdPlaylists('333', stitchedMaster, cdnFetch), stitchedMaster, 'a failing GQL request leaves the master unchanged');
+    gqlAnswer = () => ({ status: 200, json: async () => ({ data: { video: { seekPreviewsURL: storyboard } } }) });
+    missing = new Set();
+    W.ReplayDvrPlaylists = false;
+    gqlCalls = [];
+    assertEq(await W.swapReplayAdPlaylists('444', stitchedMaster, cdnFetch), stitchedMaster, 'opt-out: the master is unchanged');
+    assertEq(gqlCalls.length, 0, 'opt-out: no request');
+    W.ReplayDvrPlaylists = true;
+
+    section('hookWorkerFetch: replay masters (68.23.0)');
+    const workerRequests = [];
+    const untouchedMaster = new Response(stitchedMaster, { status: 200 });
+    W.fetch = async (url) => {
+        workerRequests.push(url);
+        if (url.includes('/556.m3u8')) return untouchedMaster;
+        if (url.startsWith('https://usher.ttvnw.net/vod/')) return new Response(stitchedMaster, { status: 200 });
+        if (url.endsWith('/index-dvr.m3u8')) return new Response('#EXTM3U\n#EXTINF:10.000,\n0.ts', { status: 200 });
+        return new Response('other', { status: 200 });
+    };
+    W.hookWorkerFetch();
+    const masterResponse = await W.fetch('https://usher.ttvnw.net/vod/v2/555.m3u8?acmb=x&sig=y');
+    const masterText = await masterResponse.text();
+    assert(!masterText.includes('/v1/vod/') && masterText.includes(base + '/1080p60/index-dvr.m3u8'), 'the hooked worker fetch hands the player the swapped replay master');
+    const otherResponse = await W.fetch('https://example.invalid/segment.ts');
+    assertEq(await otherResponse.text(), 'other', 'other requests pass through');
+    W.ReplayDvrPlaylists = false;
+    assert((await W.fetch('https://usher.ttvnw.net/vod/v2/556.m3u8?sig=y')) === untouchedMaster, 'opt-out: the hooked fetch hands over Twitch\'s own response');
+    W.ReplayDvrPlaylists = true;
+    const hookSource = format.declarationSource('hookWorkerFetch');
+    assert(hookSource.indexOf('getReplayMasterVideoId(url)') < hookSource.indexOf("url.includes('/channel/hls/')"), 'the replay check sits before the live master path and only acts on replay masters');
+}
+
 (async () => {
 for (const format of formats) {
     currentFormat = format.name;
     workerTests(format);
     await mainTests(format);
     await backupTests(format);
+    await replayDvrTests(format);
 }
 
 // Both formats must carry the same code (CLAUDE.md: synced pair)
@@ -2531,7 +2659,7 @@ for (const file of ['vaft.user.js', 'vaft-ublock-origin.js']) {
     const text = require('fs').readFileSync(require('path').join(__dirname, '..', 'vaft', file), 'utf8');
     const switched = [...text.matchAll(/localStorage\.getItem\('twitchAdSolutions_\w+'\)\s*===\s*'(?:true|false)'\)\s*\{\s*(\w+)\s*=/g)].map((m) => m[1]);
     const workerOptions = switched.filter((name) => new RegExp('scope\\.' + name + '\\s*=').test(text));
-    assert(workerOptions.includes('SwitchBackupLogin') && workerOptions.includes('BackupTokensSignedOut'), '[' + file + '] the localStorage switches are found');
+    assert(workerOptions.includes('SwitchBackupLogin') && workerOptions.includes('BackupTokensSignedOut') && workerOptions.includes('ReplayDvrPlaylists'), '[' + file + '] the localStorage switches are found');
     assertDeepEq(workerOptions.filter((name) => !text.includes(name + ' = ${' + name + '};')), [], '[' + file + '] every switched worker option is injected into the worker blob');
     // 68.21.2 (#61), main thread only (the init block is not a function the tests can load)
     assert(/localStorage\.getItem\('twitchAdSolutions_deferHiddenReload'\) === 'false'\) \{\s*hiddenReloadState\.enabled = false;/.test(text), '[' + file + '] twitchAdSolutions_deferHiddenReload=false turns the hidden-tab postponing off');

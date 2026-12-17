@@ -46,7 +46,7 @@ Remove any older TwitchAdSolutions / vaft userscript first (for example from pix
 - **Repairs itself.** vaft notices when it missed Twitch's video worker, when a paused player resumes into an ad, or when the player shows Error #1000–#4000 after a reload or during an ad break, and replaces the player (or the page, at most once) instead of leaving ads or a dead player.
 - **Respects your settings.** A mute set with the player button, the volume slider or the `m` key survives the reload after an ad break.
 - **Lighter in the background.** Exactly one player check runs, even after many tab switches ([reported upstream](https://github.com/ryanbr/TwitchAdSolutions/issues/267)). An ad break that ends in a background tab no longer leaves the stream paused there: the player reload waits until the tab is visible again.
-- **Replays (VODs) without ads.** On a replay, vaft blocks the page's requests to Twitch's ad server, so the replay continues without the ad (from ryanbr).
+- **Replays (VODs) without ads.** On a replay, vaft blocks the page's requests to Twitch's ad server, so the replay continues without the ad (from ryanbr). Where Twitch stitches the ad into the replay itself, vaft plays the plain replay files of the same video instead.
 - **Better diagnostics.** `[AD DEBUG]` console lines for switches, timing and ads vaft could not block (`Ad watchdog —`), see [DEBUG.md](DEBUG.md).
 
 Every version is described in the [CHANGELOG](CHANGELOG.md) and published as a [release](https://github.com/Helli24/TwitchAdSolutions/releases) with all scripts, a ZIP bundle and SHA-256 checksums.

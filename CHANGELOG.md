@@ -1,3 +1,12 @@
+## v68.23.0 (2026-12-17)
+
+### Fixed
+- **Replay (VOD) ads that are part of the video are skipped** (`replayDvrPlaylists`, #67). Field reports (v134, Chrome, replays of an offline channel): ads still played at the start and in the middle of replays, although the replay ad requests were blocked (68.22.0). The replay master playlist showed why: Twitch serves part of its viewers (a Twitch experiment, `UNITAG_VIDEO_ROLLOUT_5486` in the reporter's requests) replays from a new playlist server (`<region>.playlist.ttvnw.net/v1/vod/…`, `MANIFEST-NODE="elastic-weaver…"`) that stitches the ad into the video itself, while other viewers get the same replay as plain files on Twitch's CDN (`…/<quality>/index-dvr.m3u8`), which carry no ads. When a replay master lists the ad-stitched playlists, vaft now looks up the replay's folder on the CDN (the folder of its seek-preview images, one GQL request per replay), checks each quality's plain file once and hands the player those instead. A quality without a plain file is left out, so the player cannot switch to an ad-stitched one. If no plain file is found, the master stays as Twitch sent it and the log says that the ads are not blocked. Only replay masters (`usher.ttvnw.net/vod/…`) are touched; live streams take exactly the old path. Log line: `Replay <id>: Twitch served ad-stitched playlists (/v1/vod/) — playing the plain replay files instead (5 of 5 qualities, <host>)`. Set `twitchAdSolutions_replayDvrPlaylists` to `false` to turn it off. Reading the replay folder from the seek-preview URL is the approach TwitchNoSub uses for subscriber-only replays.
+- Plain replay files (`index-dvr.m3u8`) of a replay that is still being recorded have no end tag; they now count as replays, so they are never logged as an untracked live stream.
+
+### Tests
+- 1557 checks: replay and live master URLs (a channel named with digits only included), look-alike hosts, the folder from the seek-preview URL, the master rewrite (swapped, left out, other lines kept), the swap with one GQL request per replay, a refused or segment-less plain file, no seek-preview URL, a failing GQL request, the opt-out, and the hooked worker fetch (the swapped master reaches the player, the opt-out hands over Twitch's own response). Each change was checked by reverting it (14 reverts, each fails a test).
+
 ## v68.22.0 (2026-12-17)
 
 ### Added

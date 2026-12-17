@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.22.0
+// @version      68.23.0
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,8 +47,8 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 134;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.22.0';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 135;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.23.0';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -155,6 +155,8 @@
         scope.RecoverySegmentsMaxAgeMs = 30000;// Fork: recovery segments older than this are not replayed (field log v110: segments cached 4.7 h earlier failed with HTTP 403 and the player showed Error #2000)
         scope.UntrackedAdReloads = [];// planUntrackedAdReload: timestamps of the reloads it asked for in the last 10 minutes
         scope.UntrackedAdReloadGaveUpAt = 0;// planUntrackedAdReload: last "giving up" log
+        scope.ReplayDvrPlaylists = true;// Fork (68.23.0, #67): on a replay whose master lists Twitch's ad-stitched /v1/vod/ playlists, use the plain index-dvr.m3u8 files of the same replay instead (swapReplayAdPlaylists). Opt-out: twitchAdSolutions_replayDvrPlaylists=false
+        scope.ReplayDvrBases = Object.create(null);// swapReplayAdPlaylists: video id -> plain replay folder URL (or '' when none was found), so a master fetched again asks GQL once
         scope.UntrackedPlaylists = Object.create(null);// Untracked-playlist diagnostic: described URL -> { firstAt, lastAdLogAt }
         scope.RecentWorkerRequests = [];// Ad watchdog: last 100 worker fetches as { t, u } (host + truncated path, no query)
         scope.AllSegmentsAreAdSegments = false;
@@ -478,6 +480,10 @@
                     ${alignReturnFromBackup.toString()}
                     ${describeRequestUrl.toString()}
                     ${isReplayPlaylist.toString()}
+                    ${getReplayMasterVideoId.toString()}
+                    ${getReplayDvrBase.toString()}
+                    ${rewriteReplayMaster.toString()}
+                    ${swapReplayAdPlaylists.toString()}
                     ${noteUntrackedPlaylist.toString()}
                     ${planUntrackedAdReload.toString()}
                     ${warmBackupSession.toString()}
@@ -522,6 +528,7 @@
                     LowQualityFirst = ${LowQualityFirst};
                     AlignBackupSequence = ${AlignBackupSequence};
                     UntrackedReload = ${UntrackedReload};
+                    ReplayDvrPlaylists = ${ReplayDvrPlaylists};
                     PictureByPictureBackup = ${PictureByPictureBackup};
                     AndroidBackups = ${AndroidBackups};
                     LiveMarkerBreakEnd = ${LiveMarkerBreakEnd};
@@ -737,6 +744,15 @@
                     return new Response(BLANK_MP4);
                 }
                 url = url.trimEnd();
+                const replayVideoId = ReplayDvrPlaylists ? getReplayMasterVideoId(url) : null;
+                if (replayVideoId) {
+                    // Fork (68.23.0, #67): a replay master; live masters never get here (getReplayMasterVideoId)
+                    return realFetch(url, options).then(async function(response) {
+                        if (response.status !== 200) return response;
+                        const masterText = await response.text();
+                        return new Response(await swapReplayAdPlaylists(replayVideoId, masterText, realFetch));
+                    });
+                }
                 if (url.endsWith('m3u8')) {
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
@@ -1545,10 +1561,118 @@
     function isReplayPlaylist(url, textStr) {
         if (textStr.includes('#EXT-X-ENDLIST') || textStr.includes('#EXT-X-PLAYLIST-TYPE:VOD')) return true;
         try {
-            return /\/vod\//.test(new URL(url).pathname);
+            const pathname = new URL(url).pathname;
+            return /\/vod\//.test(pathname) || pathname.endsWith('/index-dvr.m3u8');
         } catch {
             return false;
         }
+    }
+    // Fork (68.23.0, #67): Twitch serves part of its viewers (experiment UNITAG_VIDEO_ROLLOUT_5486, field report #67) replays
+    // whose master lists ad-stitched media playlists (`<region>.playlist.ttvnw.net/v1/vod/<token>.m3u8`, MANIFEST-NODE
+    // "elastic-weaver"); the ad is part of the video there, so blocking the ad request (shouldBlockVodAdRequest) cannot stop it.
+    // Other viewers get the same replay as plain files on Twitch's CDN (`<host>/<folder>/<quality>/index-dvr.m3u8`), which
+    // carry no ads and which Twitch's player plays for them. Replay masters only: usher /vod/<id>.m3u8 or /vod/v2/<id>.m3u8.
+    // Live masters (/channel/hls/) never match. Returns the video id or null. Worker-serialized.
+    function getReplayMasterVideoId(url) {
+        try {
+            const parsed = new URL(url);
+            if (parsed.hostname !== 'usher.ttvnw.net') return null;
+            const match = parsed.pathname.match(/^\/vod\/(?:v2\/)?v?(\d+)\.m3u8$/);
+            return match ? match[1] : null;
+        } catch {
+            return null;
+        }
+    }
+    // The replay's folder on Twitch's CDN, read from its seek-preview (storyboard) URL, which sits in the same folder:
+    // https://<host>/<folder>/storyboards/<id>-info.json -> https://<host>/<folder>. null for anything else. Worker-serialized.
+    function getReplayDvrBase(seekPreviewsUrl) {
+        try {
+            const parsed = new URL(seekPreviewsUrl);
+            if (parsed.protocol !== 'https:') return null;
+            const parts = parsed.pathname.split('/').filter(Boolean);
+            const at = parts.indexOf('storyboards');
+            if (at < 1) return null;
+            return 'https://' + parsed.host + '/' + parts.slice(0, at).join('/');
+        } catch {
+            return null;
+        }
+    }
+    // Replaces the variant URL of each /v1/vod/ variant: by its STABLE-VARIANT-ID in `replacements` (id -> URL), or drops the
+    // variant when it has no replacement, so the player cannot switch to an ad-stitched quality. Returns the master text and
+    // the number of swapped and dropped variants. Other lines stay as they are. Worker-serialized.
+    function rewriteReplayMaster(masterText, replacements) {
+        const lines = masterText.split(/\r?\n/);
+        const out = [];
+        let swapped = 0;
+        let dropped = 0;
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const next = lines[i + 1];
+            if (line.startsWith('#EXT-X-STREAM-INF') && typeof next === 'string' && next.includes('/v1/vod/')) {
+                const id = (line.match(/STABLE-VARIANT-ID="([^"]+)"/) || [])[1];
+                if (id && replacements[id]) {
+                    out.push(line, replacements[id]);
+                    swapped++;
+                } else {
+                    dropped++;
+                }
+                i++;
+                continue;
+            }
+            out.push(line);
+        }
+        return { text: out.join('\n'), swapped, dropped };
+    }
+    // Swaps the ad-stitched variants of a replay master for the plain index-dvr.m3u8 files of the same replay. The folder comes
+    // from the replay's seekPreviewsURL (GQL); each plain file is fetched once and used only when it answers 200 with segments.
+    // When nothing is found, the master is returned unchanged (the ad may play, as before). Never throws. Worker-serialized.
+    async function swapReplayAdPlaylists(videoId, masterText, realFetch) {
+        if (!ReplayDvrPlaylists || !videoId || !masterText.includes('/v1/vod/')) return masterText;
+        const withTimeout = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+        const ids = [...masterText.matchAll(/^#EXT-X-STREAM-INF[^\n]*STABLE-VARIANT-ID="([^"]+)"[^\n]*\r?\n[^\n]*\/v1\/vod\//gm)].map((m) => m[1]);
+        let reason = '';
+        try {
+            let base = ReplayDvrBases[videoId];
+            if (base === undefined) {
+                base = '';
+                const response = await withTimeout(gqlRequest({ query: 'query { video(id: "' + videoId + '") { seekPreviewsURL } }' }), 4000);
+                if (!response) {
+                    reason = 'GQL request timed out';
+                } else if (response.status !== 200) {
+                    reason = 'GQL HTTP ' + response.status;
+                } else {
+                    const data = await response.json();
+                    base = getReplayDvrBase(data?.data?.video?.seekPreviewsURL) || '';
+                    if (!base) reason = 'no seek-preview URL for this replay';
+                }
+                if (base || reason !== 'GQL request timed out') ReplayDvrBases[videoId] = base;
+            } else if (!base) {
+                reason = 'no plain replay folder found earlier';
+            }
+            const replacements = {};
+            if (base) {
+                const checks = await Promise.all(ids.map(async (id) => {
+                    const candidate = base + '/' + id + '/index-dvr.m3u8';
+                    const response = await withTimeout(realFetch(candidate).catch(() => null), 4000);
+                    if (!response || response.status !== 200) return null;
+                    const text = await response.text().catch(() => '');
+                    return text.includes('#EXTINF') ? [id, candidate] : null;
+                }));
+                for (const check of checks) {
+                    if (check) replacements[check[0]] = check[1];
+                }
+                if (Object.keys(replacements).length === 0) reason = 'no plain replay file answered (' + base.split('/')[2] + ')';
+            }
+            if (Object.keys(replacements).length > 0) {
+                const result = rewriteReplayMaster(masterText, replacements);
+                console.log('[AD DEBUG] Replay ' + videoId + ': Twitch served ad-stitched playlists (/v1/vod/) — playing the plain replay files instead (' + result.swapped + ' of ' + ids.length + ' qualities' + (result.dropped ? ', ' + result.dropped + ' without a plain file left out' : '') + ', ' + base.split('/')[2] + '). Opt-out: twitchAdSolutions_replayDvrPlaylists=false');
+                return result.text;
+            }
+        } catch (err) {
+            reason = 'error: ' + (err && err.message ? err.message : String(err));
+        }
+        console.log('[AD DEBUG] Replay ' + videoId + ': Twitch served ad-stitched playlists (/v1/vod/), no plain replay files found (' + reason + ') — ads in this replay are NOT blocked');
+        return masterText;
     }
     // Ad watchdog: host + path of a request URL, without query/fragment (tokens live there), path cut to
     // 60 chars (segment paths are long opaque tokens). null for anything that is not an absolute URL.
@@ -4827,6 +4951,10 @@
         if (localStorage.getItem('twitchAdSolutions_errorRecovery') === 'false') {
             playerErrorState.enabled = false;
             console.log('[AD DEBUG] Player error recovery disabled via localStorage — no reload when Twitch shows an error after a vaft reload');
+        }
+        if (localStorage.getItem('twitchAdSolutions_replayDvrPlaylists') === 'false') {
+            ReplayDvrPlaylists = false;
+            console.log('[AD DEBUG] ReplayDvrPlaylists disabled via localStorage — replays keep Twitch\'s ad-stitched playlists');
         }
         if (localStorage.getItem('twitchAdSolutions_disableVodAdBlock') === 'true') {
             vodAdBlockState.enabled = false;

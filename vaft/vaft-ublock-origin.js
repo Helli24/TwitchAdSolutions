@@ -37,8 +37,8 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 136;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.23.1';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 137;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.23.2';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -147,6 +147,13 @@ twitch-videoad.js text/javascript
         scope.ReplayDvrBases = Object.create(null);// swapReplayAdPlaylists: video id -> plain replay folder URL (or '' when none was found), so a master fetched again asks GQL once
         scope.UntrackedPlaylists = Object.create(null);// Untracked-playlist diagnostic: described URL -> { firstAt, lastAdLogAt }
         scope.RecentWorkerRequests = [];// Ad watchdog: last 100 worker fetches as { t, u } (host + truncated path, no query)
+        scope.ServedSegmentPdts = new Map();// Fork (68.23.2, reload position diagnostic): segment URL -> { pdt, dur, gen } of the playlists handed to the player (noteServedSegments, at most ServedSegmentPdtsMax)
+        scope.ServedSegmentPdtsMax = 400;
+        scope.ServedPlaylistGeneration = 0;// counts the playlists handed to the player; a segment listed after a reload has a higher gen than the reload probe
+        scope.LastFetchedSegment = null;// { pdt, dur } of the last segment the player fetched that a served playlist listed
+        scope.ReloadPositionProbe = null;// Fork (68.23.2): { kind, armedAt, gen, frontier, bufferAhead } set by TriggeredPlayerReload; noteSegmentFetch logs where the reloaded player starts
+        scope.ReloadPositionProbeMaxMs = 20000;// the probe is dropped when the new player fetched no known segment within this time
+        scope.BackupSwitchServedMaxAgeMs = 20000;// Fork (68.23.2): a backup-to-backup switch is aligned to the last served backup playlist only when it was served this recently
         scope.AllSegmentsAreAdSegments = false;
         scope.StreamInfoMaxAgeMs = 30 * 60 * 1000;
     }
@@ -260,6 +267,8 @@ twitch-videoad.js text/javascript
             BackupSequenceOffset: null,// AlignBackupSequence: media-sequence offset (native - backup) fixed at the backup switch, applied to every backup poll of the break; null = not computed
             LastServedBackupM3U8: null,// Fork (68.20.3): the last backup playlist the player got (renumbered); alignReturnFromBackup matches the next main playlist to it
             LastServedBackupType: null,// Fork (68.20.3): its player type, for the return log
+            LastServedBackupAt: 0,// Fork (68.23.2): when it was served; getBackupSwitchAlignment uses it only while fresh
+            LoggedKeptActiveBackupThisBreak: false,// Fork (68.23.2): keepActiveCleanBackupFirst logged that it re-added the clean active type
             ReturnSequenceOffset: 0,// Fork (68.20.3): offset applied to every main playlist after a return from a backup, until the player is reloaded
             LastUnmatchedAdDiagAt: 0,// Diagnostic: last time a native playlist without known ad signifiers carried non-live segment titles (rate limit)
             FastAutoplayConsecutive: 0,// Count of consecutive fast-autoplay wins — triggers periodic re-probe to catch channel recovery.
@@ -449,6 +458,11 @@ twitch-videoad.js text/javascript
                     ${getBackupSequenceOffset.toString()}
                     ${shiftMediaSequence.toString()}
                     ${alignReturnFromBackup.toString()}
+                    ${getBackupSwitchAlignment.toString()}
+                    ${keepActiveCleanBackupFirst.toString()}
+                    ${noteServedSegments.toString()}
+                    ${noteSegmentFetch.toString()}
+                    ${armReloadPositionProbe.toString()}
                     ${describeRequestUrl.toString()}
                     ${isReplayPlaylist.toString()}
                     ${getReplayMasterVideoId.toString()}
@@ -559,6 +573,8 @@ twitch-videoad.js text/javascript
                             }
                         } else if (e.data.key == 'TriggeredPlayerReload') {
                             HasTriggeredPlayerReload = true;
+                            // Fork (68.23.2): where does the reloaded player start? (noteSegmentFetch)
+                            armReloadPositionProbe(e.data.value, Date.now());
                         } else if (e.data.key == 'GetRecentRequests') {
                             postMessage({ key: 'RecentRequests', value: RecentWorkerRequests.slice() });
                         } else if (e.data.key == 'ReloadSkipped') {
@@ -706,6 +722,9 @@ twitch-videoad.js text/javascript
                     RecentWorkerRequests.push({ t: Date.now(), u: described });
                     if (RecentWorkerRequests.length > 100) RecentWorkerRequests.shift();
                 }
+                if (typeof url === 'string' && !url.trimEnd().endsWith('m3u8')) {
+                    noteSegmentFetch(url, Date.now());
+                }
             } catch {}
             if (typeof url === 'string') {
                 if (AdSegmentCache.has(url)) {
@@ -725,7 +744,11 @@ twitch-videoad.js text/javascript
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status === 200) {
-                                resolve(new Response(await processM3U8(url, await response.text(), realFetch)));
+                                const servedM3u8 = await processM3U8(url, await response.text(), realFetch);
+                                try {
+                                    noteServedSegments(servedM3u8);
+                                } catch {}
+                                resolve(new Response(servedM3u8));
                             } else {
                                 resolve(response);
                             }
@@ -1372,6 +1395,118 @@ twitch-videoad.js text/javascript
         console.log('[AD DEBUG] Back on the main stream after the ' + streamInfo.LastServedBackupType + ' backup — player got up to segment ' + servedInfo.last + ' (' + fmt(servedInfo.newest) + '), main has ' +
             mainInfo.last + ' (' + fmt(mainInfo.newest) + ')' + (offset !== 0 ? ': renumbering main by ' + (offset > 0 ? '+' : '') + offset + ' so the player does not replay or skip video' : ': numbering lines up'));
         return shiftMediaSequence(textStr, offset);
+    }
+    // Fork (68.23.2, AlignBackupSequence): the offset for a backup switch (worker-serialized). The first backup of a
+    // break is matched to the native playlist. A switch from one backup to another (another type, or the other kind
+    // of token) is matched to the last backup playlist the player got, by PROGRAM-DATE-TIME to the nearest segment:
+    // the native playlist numbers its ad segments too and every ad ends on a short segment, so during the ad it runs
+    // ahead of the numbering the player follows. Field log v135 (schradin): site-PS4 aligned by -3964, the switch to
+    // autoplay 57s later by -3962 from native, so the player took the 2 segments after the last one it had as new
+    // and showed ~4s twice. A served playlist older than BackupSwitchServedMaxAgeMs (the viewer left the channel
+    // during the break) is not used.
+    function getBackupSwitchAlignment(streamInfo, nativeM3u8, backupM3u8, now) {
+        const served = streamInfo.LastServedBackupM3U8;
+        if (served && (now - (streamInfo.LastServedBackupAt || 0)) < BackupSwitchServedMaxAgeMs) {
+            const fromServed = getBackupSequenceOffset(served, backupM3u8, true);
+            const s = fromServed.nativeInfo;
+            const b = fromServed.backupInfo;
+            if (!isNaN(s.last) && !isNaN(b.last) && !isNaN(s.newest) && !isNaN(b.newest)) {
+                return { offset: fromServed.offset, reference: 'served', referenceInfo: s, backupInfo: b };
+            }
+        }
+        const fromNative = getBackupSequenceOffset(nativeM3u8, backupM3u8);
+        return { offset: fromNative.offset, reference: 'native', referenceInfo: fromNative.nativeInfo, backupInfo: fromNative.backupInfo };
+    }
+    // Fork (68.23.2): a clean active backup is probed first (worker-serialized). Since 68.14.0 it was only moved to
+    // the front when it was in playerTypesToTry; a type that is added only in some situations (site-PS4 within
+    // ColdStartWindowMs of the stream start) dropped out of the list mid-break, and autoplay replaced the clean
+    // full-quality backup (field log v135: clean site-PS4 replaced by 360p autoplay 57s into a stream-start ad).
+    // It is put back at the front. Returns whether the active type now leads the list.
+    function keepActiveCleanBackupFirst(streamInfo, playerTypesToTry) {
+        const active = streamInfo.ActiveBackupPlayerType;
+        if (!active || !streamInfo.ActiveBackupWasClean) {
+            return false;
+        }
+        const activeIdx = playerTypesToTry.indexOf(active);
+        if (activeIdx === 0) {
+            return true;
+        }
+        if (activeIdx > 0) {
+            playerTypesToTry.splice(activeIdx, 1);
+        } else if (!streamInfo.LoggedKeptActiveBackupThisBreak) {
+            streamInfo.LoggedKeptActiveBackupThisBreak = true;
+            console.log('[AD DEBUG] Keeping the clean ' + active + ' backup — it is no longer in the probe list, but it is still served without ads');
+        }
+        playerTypesToTry.unshift(active);
+        return true;
+    }
+    // Fork (68.23.2, reload position diagnostic, worker-serialized): remembers the PROGRAM-DATE-TIME of every segment in
+    // a playlist handed to the player, so noteSegmentFetch can tell which second of the stream a segment request is.
+    function noteServedSegments(m3u8) {
+        if (typeof m3u8 !== 'string' || !m3u8.includes('#EXT-X-PROGRAM-DATE-TIME')) {
+            return;
+        }
+        ServedPlaylistGeneration++;
+        let pdt = NaN;
+        let dur = 0;
+        for (const rawLine of m3u8.split('\n')) {
+            const line = rawLine.trim();
+            if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                pdt = Date.parse(line.substring(25));
+            } else if (line.startsWith('#EXTINF:')) {
+                dur = parseFloat(line.substring(8)) || 0;
+            } else if (line && !line.startsWith('#')) {
+                if (!isNaN(pdt)) {
+                    ServedSegmentPdts.delete(line);
+                    ServedSegmentPdts.set(line, { pdt: pdt, dur: dur, gen: ServedPlaylistGeneration });
+                }
+                pdt = NaN;
+                dur = 0;
+            }
+        }
+        while (ServedSegmentPdts.size > ServedSegmentPdtsMax) {
+            ServedSegmentPdts.delete(ServedSegmentPdts.keys().next().value);
+        }
+    }
+    // Fork (68.23.2, reload position diagnostic, worker-serialized): TriggeredPlayerReload from the main thread, with
+    // { hard, bufferAhead } (the old <video>'s seconds buffered ahead of its playhead, measured before setSrc).
+    function armReloadPositionProbe(reloadInfo, now) {
+        const info = reloadInfo || {};
+        ReloadPositionProbe = { kind: info.hard ? 'hard' : 'soft', armedAt: now, gen: ServedPlaylistGeneration, frontier: LastFetchedSegment, bufferAhead: info.bufferAhead };
+    }
+    // Fork (68.23.2, reload position diagnostic, worker-serialized): called for every segment request. Before a reload
+    // it tracks the last segment the player fetched (its fetch frontier). After TriggeredPlayerReload, the first
+    // segment from a playlist served after the reload is where the new player starts: compared with the old player's
+    // playhead (fetch frontier end minus the buffer ahead the main thread measured before the reload), it shows how
+    // many seconds the reload replays or skips. Log only.
+    function noteSegmentFetch(url, now) {
+        const seg = ServedSegmentPdts.get(url);
+        const probe = ReloadPositionProbe;
+        if (probe && now - probe.armedAt > ReloadPositionProbeMaxMs) {
+            ReloadPositionProbe = null;
+            console.log('[AD DEBUG] Reload position — the reloaded player fetched no known segment within ' + Math.round(ReloadPositionProbeMaxMs / 1000) + 's');
+        }
+        if (!seg) {
+            return;
+        }
+        if (ReloadPositionProbe && seg.gen > ReloadPositionProbe.gen) {
+            ReloadPositionProbe = null;
+            const fmt = (ms) => new Date(ms).toISOString().substring(11, 23);
+            const frontier = probe.frontier;
+            let line = '[AD DEBUG] Reload position (' + probe.kind + ') — the new player starts at ' + fmt(seg.pdt);
+            if (frontier && Number.isFinite(probe.bufferAhead) && probe.bufferAhead >= 0 && probe.bufferAhead < 60) {
+                const playhead = frontier.pdt + frontier.dur * 1000 - probe.bufferAhead * 1000;
+                const diff = (playhead - seg.pdt) / 1000;
+                line += ', the old player was at about ' + fmt(playhead) + ' (fetched up to ' + fmt(frontier.pdt + frontier.dur * 1000) + ', ' + probe.bufferAhead.toFixed(1) + 's buffered)' +
+                    (Math.abs(diff) < 0.5 ? ': lines up' : diff > 0 ? ': about ' + diff.toFixed(1) + 's are shown again' : ': about ' + (-diff).toFixed(1) + 's are skipped');
+            } else if (frontier) {
+                line += ', the old player had fetched up to ' + fmt(frontier.pdt + frontier.dur * 1000) + ' (its buffer ahead is unknown)';
+            } else {
+                line += ' (no segment of the old player known)';
+            }
+            console.log(line + ', ' + ((now - probe.armedAt) / 1000).toFixed(1) + 's after the reload');
+        }
+        LastFetchedSegment = { pdt: seg.pdt, dur: seg.dur };
     }
     // Shifts #EXT-X-MEDIA-SEQUENCE and Twitch's #EXT-X-TWITCH-LIVE-SEQUENCE by offset (worker-serialized).
     // Sequence numbers must not go below 0 (HLS: decimal-integer). At a preroll the native playlist is
@@ -2205,15 +2340,9 @@ twitch-videoad.js text/javascript
                 }
                 // Fork: a clean active backup is probed first, so a clean Source backup is not replaced by autoplay
                 // (field log: clean site committed, then autoplay 2s later because autoplay is probed first)
-                if (streamInfo.ActiveBackupPlayerType && streamInfo.ActiveBackupWasClean) {
-                    const activeIdx = playerTypesToTry.indexOf(streamInfo.ActiveBackupPlayerType);
-                    if (activeIdx > 0) {
-                        playerTypesToTry.splice(activeIdx, 1);
-                        playerTypesToTry.unshift(streamInfo.ActiveBackupPlayerType);
-                    }
-                    if (activeIdx >= 0) {
-                        startIndex = 0;
-                    }
+                // 68.23.2: also when the type is no longer in the list (keepActiveCleanBackupFirst)
+                if (keepActiveCleanBackupFirst(streamInfo, playerTypesToTry)) {
+                    startIndex = 0;
                 }
                 let loginSwitched = false;// Fork (68.21.0, SwitchBackupLogin): the other kind of token was tried in this search
                 let homeResort = null;// the current kind's last-resort playlists, restored when the other kind has ads too
@@ -2547,14 +2676,18 @@ twitch-videoad.js text/javascript
                     if (AlignBackupSequence) {
                         try {
                             if (backupChanged || streamInfo.BackupSequenceOffset === null) {
-                                const alignment = getBackupSequenceOffset(textStr, backupM3u8);
+                                // 68.23.2: a switch between backups follows the numbering the player got (getBackupSwitchAlignment)
+                                const alignment = getBackupSwitchAlignment(streamInfo, textStr, backupM3u8, Date.now());
                                 const offset = alignment.offset;
-                                const nativeInfo = alignment.nativeInfo;
+                                const referenceInfo = alignment.referenceInfo;
                                 const backupInfo = alignment.backupInfo;
+                                const reference = alignment.reference === 'served' ? 'previous ' + streamInfo.LastServedBackupType + ' backup up to ' + referenceInfo.last : 'native ' + referenceInfo.first + '..' + referenceInfo.last;
                                 streamInfo.BackupSequenceOffset = offset;
                                 if (offset !== 0) {
                                     const below = Math.max(-(backupInfo.first + offset), 0);// segments that would be numbered below 0 are dropped by shiftMediaSequence
-                                    console.log('[AD DEBUG] Aligning backup media sequence by ' + (offset > 0 ? '+' : '') + offset + ' (backup ' + backupInfo.first + '..' + backupInfo.last + ' → ' + Math.max(backupInfo.first + offset, 0) + '..' + Math.max(backupInfo.last + offset, 0) + ', native ' + nativeInfo.first + '..' + nativeInfo.last + ')' + (below > 0 ? ' — dropping the ' + below + ' oldest backup segments so no sequence number is below 0' : ''));
+                                    console.log('[AD DEBUG] Aligning backup media sequence by ' + (offset > 0 ? '+' : '') + offset + ' (backup ' + backupInfo.first + '..' + backupInfo.last + ' → ' + Math.max(backupInfo.first + offset, 0) + '..' + Math.max(backupInfo.last + offset, 0) + ', ' + reference + ')' + (below > 0 ? ' — dropping the ' + below + ' oldest backup segments so no sequence number is below 0' : ''));
+                                } else if (alignment.reference === 'served') {
+                                    console.log('[AD DEBUG] Backup numbering lines up with the ' + reference);
                                 }
                             }
                             backupM3u8 = shiftMediaSequence(backupM3u8, streamInfo.BackupSequenceOffset);
@@ -2773,6 +2906,7 @@ twitch-videoad.js text/javascript
                 streamInfo.LoggedWarmAdsThisBreak = false;
                 streamInfo.LoggedWarmCleanThisBreak = false;
                 streamInfo.LoggedSitePs4ThisBreak = false;
+                streamInfo.LoggedKeptActiveBackupThisBreak = false;
                 streamInfo.LoggedWholeBreakKeepThisBreak = false;
                 streamInfo.LoggedFastPictureByPictureThisBreak = false;
                 streamInfo.LoggedEarlyReloadAfterCodecSwapThisBreak = false;
@@ -2879,6 +3013,7 @@ twitch-videoad.js text/javascript
         if (servedBackupType) {
             streamInfo.LastServedBackupM3U8 = textStr;
             streamInfo.LastServedBackupType = servedBackupType;
+            streamInfo.LastServedBackupAt = Date.now();
             return textStr;
         }
         return alignReturnFromBackup(textStr, streamInfo);
@@ -4434,8 +4569,9 @@ twitch-videoad.js text/javascript
             }
             const videoBeforeReload = getPlayerVideoElement();
             const reloadedAt = Date.now();
+            const bufferAheadBeforeReload = getBufferAhead(videoBeforeReload);// Fork (68.23.2): for the worker's reload position diagnostic
             playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });
-            postTwitchWorkerMessage('TriggeredPlayerReload');
+            postTwitchWorkerMessage('TriggeredPlayerReload', { hard: hardReload, bufferAhead: bufferAheadBeforeReload });
             player.play()?.catch?.(() => {});
             // Fork (68.20.3): after a hard reload, jump to the live edge as soon as the new <video> has data instead
             // of after a fixed 3000ms: until then the player plays video from behind live that the backup already
@@ -4519,6 +4655,25 @@ twitch-videoad.js text/javascript
             startDriftCorrection(video);
         }
         return true;
+    }
+    // Fork (68.23.2): seconds buffered ahead of the playhead in the range that holds it (null when unknown). Main thread;
+    // sent with TriggeredPlayerReload so the worker can tell the old player's playhead from its fetch frontier.
+    function getBufferAhead(video) {
+        try {
+            if (!video || !video.buffered) {
+                return null;
+            }
+            const t = video.currentTime;
+            for (let i = 0; i < video.buffered.length; i++) {
+                if (video.buffered.start(i) <= t + 0.1 && t <= video.buffered.end(i)) {
+                    const ahead = video.buffered.end(i) - t;
+                    return Number.isFinite(ahead) && ahead >= 0 && ahead < 3600 ? ahead : null;
+                }
+            }
+            return 0;
+        } catch {
+            return null;
+        }
     }
     window.reloadTwitchPlayer = () => {
         doTwitchPlayerTask(false, true);

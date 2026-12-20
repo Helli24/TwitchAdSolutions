@@ -1,3 +1,15 @@
+## v68.23.3 (2026-12-20)
+
+### Added
+- **Diagnostic: who turns the sound back on after an ad.** Field report (v137): a stream the viewer had muted played with sound again after the reload at the end of an ad. The log showed vaft keeping the mute through the reload (`Hard reload: player muted by the user — keeping it muted`) and nothing after it. One place in vaft can still unmute there without a log line: the check 3 s after every reload unmutes the player unless Twitch's saved `video-muted` setting says muted (upstream code). Two log lines now show who unmutes:
+  - `Post-reload unmute (3s check) — video-muted in localStorage: …, user mute: yes|no` when that check unmutes the player.
+  - `Player unmuted without input while the user had muted it — 3.1s after the last vaft reload (hard, early)` when the player gets unmuted while the viewer's own mute stands and nobody pressed anything. Without a vaft unmute line right before it, Twitch did it.
+
+  Log only; it decides the fix.
+
+### Tests
+- 1709 checks: the 3 s check's line (no saved value, a saved unmuted value, no line with a saved mute) and the unmute notice (with and without a recent reload, not while no user mute stands, not for a mute). Each change was checked by reverting it (6 reverts, each fails a test).
+
 ## v68.23.2 (2026-12-20)
 
 ### Fixed

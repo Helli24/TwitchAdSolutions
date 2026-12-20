@@ -1,3 +1,16 @@
+## v68.23.2 (2026-12-20)
+
+### Fixed
+- **No more replayed seconds when the backup stream changes during an ad.** Field log (v135, an ad 36 s after opening a channel): the clean full-quality PlayStation stream (`sitePs4Backup`) was replaced by the 360p stream 57 s into the ad, and about 4 s of video were shown twice. Two causes:
+  - site-PS4 is only tried within 90 s of opening a channel. Once that time had passed it was no longer in the list of backups to try, and the rule that keeps a clean active backup (68.14.0) only looked inside that list, so 360p replaced it. A clean active backup is now kept even when it is no longer in the list. Log line: `Keeping the clean site-PS4 backup — it is no longer in the probe list, but it is still served without ads`.
+  - At a switch from one backup to another, the new backup was renumbered onto the main stream (`alignBackupSequence`). During an ad the main stream numbers its ad segments too, and every ad ends on a short segment, so it runs ahead of the backup's numbering (here by 2 segments). The player took the 2 segments after the last one it had as new video. A switch between backups now follows the numbering of the previous backup playlist the player got, matched by time to the nearest segment. The first backup of an ad is matched to the main stream as before. The `Aligning backup media sequence` line now names what it was matched to.
+
+### Added
+- **Diagnostic: where the player starts after a reload.** At the end of an ad vaft reloads the player, and the new player may start a few seconds before the point the old one had reached, which shows those seconds again. vaft now notes the time of every segment the player requests and logs, for the first segment after a reload: `Reload position (hard) — the new player starts at …, the old player was at about … (…): about 2.4s are shown again` (or `skipped`, or `lines up`). Log only; it decides whether the reload at the end of an ad needs a change.
+
+### Tests
+- 1681 checks: the field numbers of the switch (-3964 instead of -3962, also with 20 ms of time jitter), an outdated previous playlist and the first backup of an ad (matched to the main stream), the clean site-PS4 kept past 90 s without a new token, the switch after it served without a numbering jump, the reload position (repeat, skip, unknown buffer, segments of the old player, timeout, size cap) and the hooked worker fetch and main-thread message that feed it. Each change was checked by reverting it (14 reverts, each fails a test).
+
 ## v68.23.1 (2026-12-17)
 
 ### Fixed

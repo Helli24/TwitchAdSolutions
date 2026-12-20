@@ -57,7 +57,7 @@ function workerTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
-        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
+        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
@@ -315,6 +315,113 @@ function workerTests(format) {
     assert(trimmedTags.includes('#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n'), 'a dropped discontinuity is counted into DISCONTINUITY-SEQUENCE');
     assertEq((trimmedTags.match(/#EXT-X-DISCONTINUITY\n/g) || []).length, 1, 'the discontinuity before the first kept segment stays');
 
+    // Fork 68.23.2 (field log v135, schradin): clean site-PS4 aligned by -3964, the switch to autoplay 57s later by
+    // -3962 from native (native ran 2 ahead through the short ad segments), so the player showed ~4s twice
+    section('backup-to-backup switch alignment (68.23.2)');
+    {
+        const swNow = Date.parse('2026-12-20T16:42:39.500Z');
+        // The site-PS4 playlist the player got last: raw 3997..4010 renumbered by -3964 = 33..46, newest 16:42:32.163
+        // (raw 3985 was 16:41:42.163 in the field log, 2s per segment)
+        const servedSitePs4 = playlist(33, 14, '2026-12-20T16:42:32.163Z');
+        const autoplayRaw = playlist(3999, 14, '2026-12-20T16:42:36.163Z');
+        const nativeAhead = playlist(22, 30, '2026-12-20T16:42:39.142Z');
+        const swInfo = newStreamInfo({ LastServedBackupM3U8: servedSitePs4, LastServedBackupType: 'site-PS4', LastServedBackupAt: swNow - 2000 });
+        const fromNative = W.getBackupSequenceOffset(nativeAhead, autoplayRaw);
+        assertEq(fromNative.offset, -3962, 'field numbers: native gives -3962');
+        let sw = W.getBackupSwitchAlignment(swInfo, nativeAhead, autoplayRaw, swNow);
+        assertEq(sw.reference, 'served', 'a switch right after a served backup is matched to that playlist');
+        assertEq(sw.offset, -3964, 'the autoplay playlist keeps the numbering the player got (-3964, not -3962)');
+        assertEq(sw.backupInfo.last + sw.offset, 48, 'autoplay raw 4012 (16:42:36.163) is numbered 48, two segments after the served 46 (16:42:32.163)');
+        sw = W.getBackupSwitchAlignment(swInfo, nativeAhead, autoplayRaw.replace('16:42:36.163', '16:42:36.183'), swNow);
+        assertEq(sw.offset, -3964, '20ms of PDT jitter between sessions still gives -3964 (nearest segment, not rounded down)');
+        swInfo.LastServedBackupAt = swNow - 60000;
+        sw = W.getBackupSwitchAlignment(swInfo, nativeAhead, autoplayRaw, swNow);
+        assert(sw.reference === 'native' && sw.offset === -3962, 'a served playlist older than BackupSwitchServedMaxAgeMs (channel left mid-break) is not used');
+        sw = W.getBackupSwitchAlignment(newStreamInfo(), nativeAhead, autoplayRaw, swNow);
+        assert(sw.reference === 'native' && sw.offset === -3962, 'the first backup of a break is matched to native (as before)');
+        swInfo.LastServedBackupAt = swNow - 2000;
+        swInfo.LastServedBackupM3U8 = '#EXTM3U\n#EXTINF:2.000,live\nx.ts';
+        sw = W.getBackupSwitchAlignment(swInfo, nativeAhead, autoplayRaw, swNow);
+        assertEq(sw.reference, 'native', 'a served playlist without sequence or PDT falls back to native');
+    }
+
+    section('keepActiveCleanBackupFirst (68.23.2)');
+    {
+        const logged = [];
+        const savedConsole = W.console;
+        W.console = { log: (m) => logged.push(String(m)) };
+        let kinfo = newStreamInfo({ ActiveBackupPlayerType: 'site-PS4', ActiveBackupWasClean: true });
+        let types = ['autoplay', 'site-android', 'site', 'popout'];
+        assertEq(W.keepActiveCleanBackupFirst(kinfo, types), true, 'a clean active type missing from the list leads');
+        assertDeepEq(types, ['site-PS4', 'autoplay', 'site-android', 'site', 'popout'], 'site-PS4 is put back at the front');
+        assert(logged.length === 1 && logged[0].includes('Keeping the clean site-PS4 backup'), 'and that is logged');
+        types = ['autoplay', 'site'];
+        W.keepActiveCleanBackupFirst(kinfo, types);
+        assertEq(logged.length, 1, 'logged once per break');
+        kinfo = newStreamInfo({ ActiveBackupPlayerType: 'site', ActiveBackupWasClean: true });
+        types = ['autoplay', 'site', 'popout'];
+        assertEq(W.keepActiveCleanBackupFirst(kinfo, types), true, 'a clean active type in the list leads');
+        assertDeepEq(types, ['site', 'autoplay', 'popout'], 'it is moved to the front (as before)');
+        kinfo = newStreamInfo({ ActiveBackupPlayerType: 'site-PS4', ActiveBackupWasClean: false });
+        types = ['autoplay', 'site'];
+        assertEq(W.keepActiveCleanBackupFirst(kinfo, types), false, 'an ad-laden active backup is not kept');
+        assertDeepEq(types, ['autoplay', 'site'], 'the list is unchanged');
+        assertEq(W.keepActiveCleanBackupFirst(newStreamInfo(), types), false, 'no active backup: nothing to keep');
+        W.console = savedConsole;
+    }
+
+    // Fork 68.23.2: where a reloaded player starts compared with where the old one was (log only)
+    section('reload position diagnostic (68.23.2)');
+    {
+        const logged = [];
+        const savedConsole = W.console;
+        W.console = { log: (m) => logged.push(String(m)) };
+        W.ServedSegmentPdts = new Map();
+        W.ServedPlaylistGeneration = 0;
+        W.LastFetchedSegment = null;
+        W.ReloadPositionProbe = null;
+        const t0 = 1000000;
+        // The backup playlist before the reload: 14 segments, newest 16:43:26.163
+        const before = playlist(62, 14, '2026-12-20T16:43:26.163Z');
+        W.noteServedSegments(before);
+        assertEq(W.ServedSegmentPdts.size, 14, 'every segment of a served playlist is remembered');
+        W.noteSegmentFetch('https://example.invalid/74.ts', t0);
+        W.noteSegmentFetch('https://example.invalid/75.ts', t0 + 2000);
+        assertEq(W.LastFetchedSegment.pdt, Date.parse('2026-12-20T16:43:26.163Z'), 'the last fetched segment is the fetch frontier');
+        W.noteSegmentFetch('https://elsewhere.invalid/init.mp4', t0 + 2100);
+        assertEq(W.LastFetchedSegment.pdt, Date.parse('2026-12-20T16:43:26.163Z'), 'an unknown URL does not move it');
+        W.armReloadPositionProbe({ hard: true, bufferAhead: 1.0 }, t0 + 3000);
+        W.noteSegmentFetch('https://example.invalid/75.ts', t0 + 3100);
+        assertEq(logged.length, 0, 'a segment from a playlist served before the reload (old player) is not the new start');
+        // The reloaded player's first playlist: main numbering, newest 16:43:28.807; it starts at 16:43:24.807
+        const after = playlist(100, 3, '2026-12-20T16:43:28.807Z').replace(/example\.invalid/g, 'main.invalid');
+        W.noteServedSegments(after);
+        W.noteSegmentFetch('https://main.invalid/100.ts', t0 + 4500);
+        assert(logged.length === 1 && logged[0].includes('Reload position (hard) — the new player starts at 16:43:24.807, the old player was at about 16:43:27.163 (fetched up to 16:43:28.163, 1.0s buffered): about 2.4s are shown again, 1.5s after the reload'), 'the replayed seconds are logged: ' + logged[0]);
+        assertEq(W.ReloadPositionProbe, null, 'logged once per reload');
+        W.noteSegmentFetch('https://main.invalid/101.ts', t0 + 6500);
+        assertEq(logged.length, 1, 'later segments are not logged');
+        // A start past the old playhead is a skip; an unknown buffer ahead still names the frontier
+        W.armReloadPositionProbe({ hard: false, bufferAhead: 5.0 }, t0 + 7000);
+        W.noteServedSegments(playlist(200, 2, '2026-12-20T16:43:40.000Z').replace(/example\.invalid/g, 'main.invalid'));
+        W.noteSegmentFetch('https://main.invalid/201.ts', t0 + 7500);
+        assert(logged[1].includes('Reload position (soft)') && logged[1].includes('about') && logged[1].includes('s are skipped'), 'a start past the old playhead is a skip');
+        W.armReloadPositionProbe({ hard: true, bufferAhead: null }, t0 + 8000);
+        W.noteServedSegments(playlist(300, 2, '2026-12-20T16:43:50.000Z').replace(/example\.invalid/g, 'main.invalid'));
+        W.noteSegmentFetch('https://main.invalid/301.ts', t0 + 8500);
+        assert(logged[2].includes('the old player had fetched up to') && logged[2].includes('its buffer ahead is unknown'), 'unknown buffer ahead: the frontier is named');
+        W.armReloadPositionProbe({ hard: true, bufferAhead: 1 }, t0 + 9000);
+        W.noteSegmentFetch('https://main.invalid/301.ts', t0 + 9000 + W.ReloadPositionProbeMaxMs + 1);
+        assert(logged[3].includes('fetched no known segment within 20s') && W.ReloadPositionProbe === null, 'a probe without a new segment is dropped after 20s');
+        for (let i = 0; i < W.ServedSegmentPdtsMax + 50; i++) {
+            W.noteServedSegments(playlist(1000 + i * 3, 3, new Date(Date.parse('2026-12-20T17:00:00Z') + i * 6000).toISOString()));
+        }
+        assertEq(W.ServedSegmentPdts.size, W.ServedSegmentPdtsMax, 'the URL map is capped');
+        W.noteServedSegments('#EXTM3U\n#EXTINF:2.000,live\nx.ts');
+        assert(!W.ServedSegmentPdts.has('x.ts'), 'a playlist without PROGRAM-DATE-TIME adds nothing');
+        W.console = savedConsole;
+    }
+
     // Fork: ad watchdog (68.10.0)
     section('describeRequestUrl');
     assertEq(W.describeRequestUrl('https://edge.ads.twitch.tv/ads?bp=midroll&token=secret'), 'edge.ads.twitch.tv/ads', 'drops the query (tokens)');
@@ -509,13 +616,14 @@ async function mainTests(format) {
     const serializedNames = [...blobSource.matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map((m) => m[1]);
     assert(serializedNames.length >= 20, 'finds the functions serialized into the worker blob (' + serializedNames.length + ')');
     assertDeepEq(serializedNames.filter((name) => !format.hasDeclaration(name)), [], 'every function serialized into the worker blob is declared');
-    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup']) {
+    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe']) {
         assert(serializedNames.includes(name), name + ' is serialized into the worker blob');
     }
     const injectedOptions = [...blobSource.matchAll(/^\s*(\w+) = \$\{(\w+)\};/gm)];
     assert(injectedOptions.length >= 10, 'finds the options injected into the worker blob (' + injectedOptions.length + ')');
     assertDeepEq(injectedOptions.filter((m) => m[1] !== m[2] || !optionsSource.includes('scope.' + m[1] + ' = ')).map((m) => m[0].trim()), [], 'every injected option is declared in declareOptions under the same name');
     assert(injectedOptions.some((m) => m[1] === 'UntrackedReload'), 'UntrackedReload is injected into the worker blob');
+    assert(blobSource.includes("e.data.key == 'TriggeredPlayerReload'") && /TriggeredPlayerReload'\) \{\s*HasTriggeredPlayerReload = true;[^}]*armReloadPositionProbe\(e\.data\.value, Date\.now\(\)\)/.test(blobSource), '68.23.2: the worker arms the reload position probe on TriggeredPlayerReload');
 
     // Fork (68.22.0, ported from ryanbr 68.5.20/68.5.141, ryanbr/TwitchAdSolutions#265; field report #65): replay ad requests
     section('shouldBlockVodAdRequest');
@@ -640,22 +748,23 @@ async function mainTests(format) {
         const logs = [];
         const srcCalls = [];
         const posted = [];
+        const postedValues = [];
         const video = { muted: false, readyState: paused ? 0 : 4, paused: paused, ended: false, isConnected: true };
         const player = { isPaused: () => paused, core: { paused: paused, state: {} }, pause() {}, play() { return Promise.resolve(); }, getHTMLVideoElement: () => video };
-        const ctx = format.loadMain(['isRecoveryReloadKind', 'doTwitchPlayerTask'], {
+        const ctx = format.loadMain(['isRecoveryReloadKind', 'getBufferAhead', 'doTwitchPlayerTask'], {
             console: { log: (m) => logs.push(String(m)) },
             getPlayerAndState: () => ({ player, state: { setSrc: (options) => srcCalls.push(options) } }),
             playerBufferState: { userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0, lastReloadDesc: '' },
             document: { pictureInPictureElement: null, addEventListener() {}, removeEventListener() {}, getElementsByTagName: () => [] },
             localStorage: { getItem: () => null, setItem() {} },
             getPlayerVideoElement: () => video,
-            postTwitchWorkerMessage: (key) => posted.push(key),
+            postTwitchWorkerMessage: (key, value) => { posted.push(key); postedValues.push(value); },
             iosSoftReload: false,
             RecoverFromSilentMute: true,
             setTimeout: () => 1,
             setInterval: () => 1, clearInterval() {}, PostReloadLiveEdgePollMs: 250
         });
-        return { ctx, logs, srcCalls, posted };
+        return { ctx, logs, srcCalls, posted, postedValues };
     };
     let rl = makeReloadCtx(true);// player stopped with an error: reports paused, readyState 0
     rl.ctx.doTwitchPlayerTask(false, true, 'early');
@@ -666,6 +775,7 @@ async function mainTests(format) {
     rl.ctx.doTwitchPlayerTask(false, true, 'error-recovery');
     assertDeepEq(rl.srcCalls, [{ isNewMediaPlayerInstance: true, refreshAccessToken: true }], 'error-recovery replaces a paused/errored player: new media player instance and new token');
     assertDeepEq(rl.posted, ['TriggeredPlayerReload'], 'and tells the worker about the reload');
+    assertDeepEq(rl.postedValues, [{ hard: true, bufferAhead: null }], '68.23.2: with the kind of reload and the old player\'s buffer ahead (unknown here: nothing buffered)');
     assert(rl.logs.join('|').includes('Reloading Twitch player (hard) — error-recovery'), 'the reload log names the kind');
     assertEq(rl.ctx.playerBufferState.lastReloadDesc, 'hard, error-recovery', 'the reload is remembered for the error diagnostic');
     rl = makeReloadCtx(false);
@@ -676,6 +786,18 @@ async function mainTests(format) {
     rl = makeReloadCtx(false);
     rl.ctx.doTwitchPlayerTask(false, true);
     assert(rl.logs.join('|').endsWith('Reloading Twitch player (soft)'), 'a reload without a kind logs as before');
+
+    // Fork 68.23.2: the old player's buffer ahead goes with TriggeredPlayerReload (reload position diagnostic)
+    section('getBufferAhead (68.23.2)');
+    {
+        const ba = format.loadMain(['getBufferAhead'], {});
+        const ranges = (list) => ({ length: list.length, start: (i) => list[i][0], end: (i) => list[i][1] });
+        assertEq(ba.getBufferAhead({ currentTime: 10, buffered: ranges([[0, 4], [8, 11.25]]) }), 1.25, 'seconds to the end of the range that holds the playhead');
+        assertEq(ba.getBufferAhead({ currentTime: 5, buffered: ranges([[0, 4], [8, 11]]) }), 0, 'playhead in a gap: nothing ahead');
+        assertEq(ba.getBufferAhead(null), null, 'no element: unknown');
+        assertEq(ba.getBufferAhead({ currentTime: 1, buffered: { length: 1, start() { throw new Error('x'); }, end: () => 2 } }), null, 'unreadable ranges: unknown');
+        assertEq(ba.getBufferAhead({ currentTime: 0, buffered: ranges([[0, Infinity]]) }), null, 'an infinite range: unknown');
+    }
 
     // Fork 68.20.3 (field log v127): after the end-of-break hard reload the player started 13.2s behind live and the
     // seek came only after a fixed 3000ms, replaying ~3s the backup had already shown
@@ -716,7 +838,7 @@ async function mainTests(format) {
         const newVideo = Object.assign(mediaAt(6.8, 20), { muted: false, paused: false, ended: false, isConnected: true });
         let current = oldVideo;
         const player = { isPaused: () => false, core: { paused: false, state: {} }, pause() {}, play() { return Promise.resolve(); }, getHTMLVideoElement: () => current };
-        const ctx = format.loadMain(['isRecoveryReloadKind', 'correctPostReloadDrift', 'doTwitchPlayerTask'], {
+        const ctx = format.loadMain(['isRecoveryReloadKind', 'correctPostReloadDrift', 'getBufferAhead', 'doTwitchPlayerTask'], {
             console: { log: (m) => logs.push(String(m)) },
             getPlayerAndState: () => ({ player, state: { setSrc() {} } }),
             playerBufferState: { userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0, lastReloadDesc: '' },
@@ -760,7 +882,7 @@ async function mainTests(format) {
         const writes = [];
         const video = { muted: false, readyState: 4, paused: false, ended: false, isConnected: true };
         const player = { isPaused: () => false, core: { paused: false, state: { quality: { group: '480p30' } } }, pause() {}, play() { return Promise.resolve(); }, getHTMLVideoElement: () => video };
-        const ctx = format.loadMain(['isRecoveryReloadKind', 'isFixedQualityPreference', 'doTwitchPlayerTask'], {
+        const ctx = format.loadMain(['isRecoveryReloadKind', 'isFixedQualityPreference', 'getBufferAhead', 'doTwitchPlayerTask'], {
             getPlayerAndState: () => ({ player, state: { setSrc() {} } }),
             playerBufferState: { userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0, lastReloadDesc: '' },
             document: { pictureInPictureElement: null, addEventListener() {}, removeEventListener() {}, getElementsByTagName: () => [] },
@@ -1322,7 +1444,7 @@ async function mainTests(format) {
 async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
-        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
+        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];
@@ -2408,6 +2530,38 @@ async function backupTests(format) {
     assert(logs.some((l) => l.includes('site-PS4 probed first — ad within 90s of the stream start')), 'the cold-start probe is logged');
     await breakEnd(info, 14010);
 
+    // Fork 68.23.2 (field log v135, schradin): the stream-start ad outlasts the cold-start window. The clean site-PS4
+    // stays (it was replaced by 360p autoplay), and when it does get an ad the next backup keeps the player's numbering
+    info = newTrackedStream();
+    info.CreatedAt = Date.now() - 5000;
+    adTypes = new Set();
+    requested.length = 0;
+    logs.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(16000), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'site-PS4', 'stream-start ad: clean site-PS4 committed');
+    info.CreatedAt = Date.now() - 100000;// the 90s window has run out mid-break
+    requested.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(16001), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'site-PS4', 'past the cold-start window the clean site-PS4 stays');
+    assertDeepEq(requested, [], 'no new token (its session is cached), autoplay is not requested');
+    assert(out.includes('site-PS4.backup.invalid/live-'), 'the player keeps getting the site-PS4 segments');
+    assert(logs.some((l) => l.includes('Keeping the clean site-PS4 backup')), 'the keep is logged');
+    assert(!logs.some((l) => l.includes('Switch diag — backup (autoplay)')), 'no switch to autoplay');
+    // site-PS4 gets an ad; native runs 2 segments ahead of the backups' numbering (short ad segments)
+    adTypes = new Set(['site-PS4']);
+    pdtBase -= 4000;
+    const nativeAhead = nativeAds(16004);
+    pdtBase += 4000;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAhead, realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'autoplay', 'site-PS4 with an ad: autoplay takes over');
+    assertEq(info.BackupSequenceOffset, 0, 'autoplay keeps the numbering the player got from site-PS4 (native would give +2)');
+    assert(out.includes('#EXT-X-MEDIA-SEQUENCE:100\n'), 'autoplay 100..102 is served as 100..102, like site-PS4 before');
+    assert(logs.some((l) => l.includes('Backup numbering lines up with the previous site-PS4 backup up to 102')), 'the reference is logged');
+    assertEq(W.getBackupSequenceOffset(nativeAhead, out).offset, 2, 'check: matched to native, autoplay would be numbered 2 higher (~4s replayed)');
+    await breakEnd(info, 16010);
+    assertEq(info.LoggedKeptActiveBackupThisBreak, false, 'break end re-arms the keep log');
+
     // Opt-out
     W.SitePs4Backup = false;
     info = newTrackedStream();
@@ -2424,7 +2578,7 @@ async function backupTests(format) {
 // ============================================================
 async function replayDvrTests(format) {
     const W = format.loadWorker([
-        'describeRequestUrl', 'isReplayPlaylist', 'getReplayMasterVideoId', 'getReplayDvrBase', 'rewriteReplayMaster', 'swapReplayAdPlaylists', 'hookWorkerFetch'
+        'describeRequestUrl', 'isReplayPlaylist', 'getReplayMasterVideoId', 'getReplayDvrBase', 'rewriteReplayMaster', 'swapReplayAdPlaylists', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'hookWorkerFetch'
     ]);
     const logs = [];
     W.console = { log: (m) => logs.push(String(m)), warn() {}, error() {} };
@@ -2562,6 +2716,20 @@ async function replayDvrTests(format) {
     W.ReplayDvrPlaylists = true;
     const hookSource = format.declarationSource('hookWorkerFetch');
     assert(hookSource.indexOf('getReplayMasterVideoId(url)') < hookSource.indexOf("url.includes('/channel/hls/')"), 'the replay check sits before the live master path and only acts on replay masters');
+
+    // Fork 68.23.2: the hooked fetch feeds the reload position diagnostic (served playlists, segment requests)
+    section('hookWorkerFetch: reload position diagnostic (68.23.2)');
+    const mediaText = playlist(500, 3, '2026-12-20T16:43:26.163Z');
+    W.processM3U8 = async (url, text) => text;// untracked playlists pass through unchanged
+    W.ServedSegmentPdts = new Map();
+    W.LastFetchedSegment = null;
+    W.ReloadPositionProbe = null;
+    W.fetch = async (url) => new Response(url.endsWith('.m3u8') ? mediaText : 'segment', { status: 200 });
+    W.hookWorkerFetch();
+    await (await W.fetch('https://video-weaver.invalid/v1/playlist/x.m3u8')).text();
+    assertEq(W.ServedSegmentPdts.size, 3, 'the segments of a playlist handed to the player are remembered');
+    await W.fetch('https://example.invalid/502.ts');
+    assertEq(W.LastFetchedSegment && W.LastFetchedSegment.pdt, Date.parse('2026-12-20T16:43:26.163Z'), 'a segment request moves the fetch frontier');
 }
 
 (async () => {

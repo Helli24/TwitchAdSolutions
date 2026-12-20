@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Helli24/TwitchAdSolutions
-// @version      68.23.2
+// @version      68.23.3
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Helli24/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,8 +47,8 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 137;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.23.2';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 138;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.23.3';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -4768,6 +4768,9 @@
                         const userIntendedMute = currentMutedLS && currentMutedLS.includes('"default":true');
                         if (videos.length > 0 && videos[0].muted && !userIntendedMute) {
                             videos[0].muted = false;
+                            // Fork (68.23.3, diagnostic): this unmute was silent; a user's mute came back after the
+                            // end-of-break hard reload (field log 20.12.) and the log could not say who unmuted
+                            console.log('[AD DEBUG] Post-reload unmute (3s check) — video-muted in localStorage: ' + (currentMutedLS || 'not set') + ', user mute: ' + (playerBufferState.userMuteIntent ? 'yes' : 'no'));
                         }
                         // Correct live drift after reload (correctPostReloadDrift). Fork (68.20.3): skipped when the
                         // early live-edge check above already acted.
@@ -5274,7 +5277,15 @@
                 const target = e.target;
                 if (!(target instanceof HTMLVideoElement) || target !== getPlayerVideoElement()) return;
                 if (target.muted && Date.now() - playerBufferState.lastOwnMuteAt < 1000) return;
-                if (Date.now() - playerBufferState.lastUserInputAt > 1500) return;
+                if (Date.now() - playerBufferState.lastUserInputAt > 1500) {
+                    // Fork (68.23.3, diagnostic): an unmute nobody asked for while the user's mute stands. vaft's own
+                    // unmutes log before this line ("Post-reload unmute", "backstop unmute"); without one it was Twitch.
+                    if (!target.muted && playerBufferState.userMuteIntent) {
+                        const sinceReloadMs = playerBufferState.lastReloadAt ? Date.now() - playerBufferState.lastReloadAt : Infinity;
+                        console.log('[AD DEBUG] Player unmuted without input while the user had muted it' + (sinceReloadMs < 60000 ? ' — ' + (sinceReloadMs / 1000).toFixed(1) + 's after the last vaft reload (' + (playerBufferState.lastReloadDesc || 'unknown') + ')' : '') + '; no vaft unmute line right before means Twitch did it');
+                    }
+                    return;
+                }
                 if (playerBufferState.userMuteIntent !== target.muted) {
                     playerBufferState.userMuteIntent = target.muted;
                     console.log('[AD DEBUG] User ' + (target.muted ? 'muted' : 'unmuted') + ' the player — ' + (target.muted ? 'reloads will keep it muted' : 'silent re-mute recovery active again'));

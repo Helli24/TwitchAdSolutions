@@ -901,6 +901,40 @@ async function mainTests(format) {
     assertDeepEq(qualityReload('{"default":"auto"}'), [], 'Auto: the playing rendition is not written over the preference');
     assertDeepEq(qualityReload('{"default":"chunked"}'), [['video-quality', '{"default":"480p30"}']], 'a fixed quality: the playing rendition is saved for the reload, as before');
 
+    // 68.23.3 (diagnostic, field log 20.12.): the 3000ms post-reload unmute writes a log line
+    const unmuteReload = (savedMuted, userMuteIntent) => {
+        const store = savedMuted === null ? {} : { 'video-muted': savedMuted };
+        const logs = [];
+        const timeouts = [];
+        const video = { muted: true, readyState: 4, paused: false, ended: false, isConnected: true, buffered: { length: 0 } };
+        const player = { isPaused: () => false, core: { paused: false, state: {} }, pause() {}, play() { return Promise.resolve(); }, getHTMLVideoElement: () => video };
+        const ctx = format.loadMain(['isRecoveryReloadKind', 'isFixedQualityPreference', 'getBufferAhead', 'correctPostReloadDrift', 'doTwitchPlayerTask'], {
+            console: { log: (m) => logs.push(String(m)) },
+            getPlayerAndState: () => ({ player, state: { setSrc() {} } }),
+            playerBufferState: { userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0, lastReloadDesc: '', userMuteIntent, vaftEverUnmuted: false },
+            document: { pictureInPictureElement: null, addEventListener() {}, removeEventListener() {}, getElementsByTagName: () => [video] },
+            localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
+            getPlayerVideoElement: () => video,
+            postTwitchWorkerMessage() {},
+            localStorageHookFailed: false,
+            iosSoftReload: false,
+            RecoverFromSilentMute: true,
+            setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return 1; },
+            setInterval: () => 1, clearInterval() {}, PostReloadLiveEdgePollMs: 250
+        });
+        ctx.doTwitchPlayerTask(false, true, 'worker-recovery');
+        timeouts.find((t) => t.ms === 3000).fn();
+        return { muted: video.muted, lines: logs.filter((l) => l.includes('Post-reload unmute (3s check)')) };
+    };
+    let um = unmuteReload(null, true);
+    assertEq(um.muted, false, 'no saved mute: the 3s check unmutes, as before');
+    assertDeepEq(um.lines, ['[AD DEBUG] Post-reload unmute (3s check) — video-muted in localStorage: not set, user mute: yes'], 'and says so, with the saved value and the user mute');
+    um = unmuteReload('{"default":false}', false);
+    assertDeepEq(um.lines, ['[AD DEBUG] Post-reload unmute (3s check) — video-muted in localStorage: {"default":false}, user mute: no'], 'the saved value is quoted as stored');
+    um = unmuteReload('{"default":true}', true);
+    assertEq(um.muted, true, 'a saved mute keeps the player muted');
+    assertEq(um.lines.length, 0, 'no unmute, no line');
+
     // Fork: one buffer monitor chain (68.12.1, ryanbr/TwitchAdSolutions#267). Runs the real
     // monitorPlayerBuffering with fake timers; with no player found, a tick only does the cheap parts.
     section('buffer monitor scheduling');
@@ -1269,9 +1303,11 @@ async function mainTests(format) {
     const playerVideo = new HTMLVideoElement();
     const otherVideo = new HTMLVideoElement();
     const handlers = {};
+    const muteLogs = [];
     const muteCtx = format.loadMain(['trackUserMuteIntent'], {
         HTMLVideoElement,
-        playerBufferState: { userMuteIntent: false, lastUserInputAt: 0, lastOwnMuteAt: 0 },
+        console: { log: (m) => muteLogs.push(String(m)) },
+        playerBufferState: { userMuteIntent: false, lastUserInputAt: 0, lastOwnMuteAt: 0, lastReloadAt: 0, lastReloadDesc: '' },
         getPlayerVideoElement: () => playerVideo,
         document: { addEventListener: (type, fn) => { handlers[type] = fn; } }
     });
@@ -1322,6 +1358,36 @@ async function mainTests(format) {
     handlers.wheel({ target: inPlayerEl });
     handlers.volumechange({ target: playerVideo });
     assertEq(state.userMuteIntent, false, 'wheel over the player counts as input');
+    // 68.23.3 (diagnostic, field log 20.12.): an unmute nobody asked for while the user's mute stands is logged
+    const unrequested = (l) => l.includes('Player unmuted without input while the user had muted it');
+    assertEq(muteLogs.filter(unrequested).length, 1, 'one notice so far: the unmute without input while the user mute stood (Twitch restoring volume), not the unmutes with input');
+    forgetInput();
+    playerVideo.muted = true;
+    handlers.volumechange({ target: playerVideo });
+    playerVideo.muted = false;
+    handlers.volumechange({ target: playerVideo });
+    assertEq(state.userMuteIntent, false, 'a mute and unmute without input while no user mute stands leave it unset');
+    assertEq(muteLogs.filter(unrequested).length, 1, 'an unmute without input is only logged while the user\'s mute stands (Twitch\'s own autoplay mute and unmute are not)');
+    handlers.pointerdown({ target: inPlayerEl });
+    playerVideo.muted = true;
+    handlers.volumechange({ target: playerVideo });
+    assertEq(state.userMuteIntent, true, 'muted by the user again');
+    forgetInput();
+    state.lastReloadAt = Date.now() - 3200;
+    state.lastReloadDesc = 'hard, early';
+    playerVideo.muted = false;
+    handlers.volumechange({ target: playerVideo });
+    const unrequestedLogs = muteLogs.filter(unrequested);
+    assertEq(unrequestedLogs.length, 2, 'an unmute without input while the user had muted is logged');
+    assert(/— 3\.\ds after the last vaft reload \(hard, early\)/.test(unrequestedLogs[1]), 'the notice names the time since the last reload and its kind: ' + unrequestedLogs[1]);
+    assertEq(state.userMuteIntent, true, 'the notice does not change the user\'s mute');
+    state.lastReloadAt = Date.now() - 120000;
+    handlers.volumechange({ target: playerVideo });
+    assert(!muteLogs.filter(unrequested)[2].includes('after the last vaft reload'), 'a reload long ago is not named');
+    playerVideo.muted = true;
+    const before = muteLogs.filter(unrequested).length;
+    handlers.volumechange({ target: playerVideo });
+    assertEq(muteLogs.filter(unrequested).length, before, 'a mute without input is not an unmute notice');
 
     // Fork: ad watchdog (68.10.0)
     section('checkAdWatchdog');

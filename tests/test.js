@@ -1502,6 +1502,344 @@ async function mainTests(format) {
 }
 
 // ============================================================
+// Fork 68.24.0 (LiveRecordingBackup, opt-in): the channel's live recording while every backup carries ads.
+// Recording playlists as measured by Purple AdBlock (docs/findings/2026-12-10-archive-fallback.md): an EVENT playlist
+// from the start of the stream, 10s segments, relative URLs, MPEG-TS without and fMP4 with PROGRAM-DATE-TIME.
+// ============================================================
+async function liveRecordingTests(format) {
+    const T0 = Date.parse('2026-12-21T20:00:00.000Z');// the stream started here
+    const variantUrl = 'https://native.invalid/1080p60.m3u8';
+    const recordingUrl = 'https://vod.invalid/folder/chunked/index-dvr.m3u8';
+    // Everything the worker asks for: `state` is changed by the tests
+    const setup = (enabled) => {
+        const W = format.loadWorker([
+            'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
+            'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack',
+            'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin',
+            'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver',
+            'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'getReplayDvrBase', 'rewriteReplayMaster', 'swapReplayAdPlaylists', 'getAccessToken',
+            'findLiveRecording', 'readLiveRecording', 'parseLiveRecording', 'buildLiveRecordingPlaylist', 'playLiveRecording', 'leaveLiveRecording', 'processM3U8'
+        ]);
+        const t = { W, logs: [], messages: [], gql: [], fetched: [], clock: T0 + 1000 * 1000, backupsClean: false };
+        W.Date = class extends Date { static now() { return t.clock; } };
+        W.console = { log: (m) => t.logs.push(String(m)), warn() {}, error() {} };
+        W.postMessage = (m) => t.messages.push(m);
+        W.fetch = async () => ({ blob: async () => null });
+        assertEq(W.LiveRecordingBackup, false, 'off by default');
+        W.LiveRecordingBackup = enabled;
+        t.video = { id: '123456', status: 'RECORDING' };
+        t.token = { value: 'vod-token', signature: 'vod-sig' };
+        t.masterStatus = 200;
+        t.master = ['#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=9000000,CODECS="hvc1.1.2.L123,mp4a.40.2",RESOLUTION=1920x1080,VIDEO="hevc",FRAME-RATE=60.000', 'https://vod.invalid/folder/hevc/index-dvr.m3u8',
+            '#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="avc1.64002A,mp4a.40.2",RESOLUTION=1920x1080,VIDEO="chunked",FRAME-RATE=60.000', recordingUrl,
+            '#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="avc1.4D401F,mp4a.40.2",RESOLUTION=852x480,VIDEO="480p30",FRAME-RATE=30.000', 'https://vod.invalid/folder/480p30/index-dvr.m3u8',
+            '#EXT-X-STREAM-INF:BANDWIDTH=200000,CODECS="mp4a.40.2",VIDEO="audio_only"', 'https://vod.invalid/folder/audio_only/index-dvr.m3u8'].join('\n');
+        t.recordingStatus = 200;
+        t.recordingSegments = null;// null: every segment finished recordingLagMs ago or earlier
+        t.recordingLagMs = 4000;
+        t.recordingDates = true;
+        t.recordingExtra = [];
+        t.recordingMap = false;
+        t.recording = () => {
+            const count = t.recordingSegments ?? Math.floor((t.clock - t.recordingLagMs - T0) / 10000);
+            const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:10', '#ID3-EQUIV-TDTG:2026-12-21T20:00:00', '#EXT-X-PLAYLIST-TYPE:EVENT', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-TWITCH-ELAPSED-SECS:0.000', '#EXT-X-TWITCH-TOTAL-SECS:' + count * 10];
+            if (t.recordingMap) lines.push('#EXT-X-MAP:URI="init-0.mp4"');
+            for (let i = 0; i < count; i++) {
+                if (t.recordingDates) lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(T0 + i * 10000).toISOString());
+                lines.push('#EXTINF:10.000,', i + '.ts');
+            }
+            return lines.concat(t.recordingExtra).join('\n');
+        };
+        W.gqlRequest = async (body, signedOut) => {
+            t.gql.push({ body, signedOut });
+            if (body.query) return { status: 200, json: async () => ({ data: { user: { stream: { archiveVideo: t.video } } } }) };
+            if (body.variables.isVod) return { status: 200, json: async () => ({ data: { videoPlaybackAccessToken: t.token } }) };
+            return { status: 200, json: async () => ({ data: { streamPlaybackAccessToken: { signature: 'sig', value: body.variables.playerType } } }) };
+        };
+        // Live playlists: 3 segments of 2s, numbered from the stream's start; the newest starts 2s before the clock
+        t.live = (host, title) => {
+            const first = Math.floor((t.clock - T0) / 2000) - 3;
+            const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + first];
+            if (title !== 'live') lines.push('#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-21T20:00:00.000Z",DURATION=30.0,X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"');
+            for (let i = first; i < first + 3; i++) {
+                lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(T0 + i * 2000).toISOString(), '#EXTINF:2.000,' + title, 'https://' + host + '/' + i + '.ts');
+            }
+            return lines.join('\n');
+        };
+        t.realFetch = async (url) => {
+            t.fetched.push(url);
+            const parsed = new URL(url);
+            if (parsed.hostname === 'usher.ttvnw.net' && parsed.pathname.startsWith('/vod/')) return { status: t.masterStatus, text: async () => t.master };
+            if (parsed.hostname === 'usher.ttvnw.net') return { status: 200, text: async () => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000\nhttps://backup.invalid/' + parsed.searchParams.get('token') + '.m3u8' };
+            if (parsed.hostname === 'vod.invalid') return { status: t.recordingStatus, text: async () => t.recording() };
+            return { status: 200, text: async () => t.live('backup.invalid', t.backupsClean ? 'live' : 'Amazon|1') };
+        };
+        const resolution = { Resolution: '1920x1080', FrameRate: 60, Codecs: 'avc1.64002A', Url: variantUrl };
+        t.info = W.createStreamInfo('chan', '', '?allow_source=true');
+        t.info.CreatedAt = T0;
+        t.info.Urls[variantUrl] = resolution;
+        t.info.ResolutionList.push(resolution);
+        W.StreamInfosByUrl[variantUrl] = t.info;
+        t.poll = async (title, seconds = 2) => {
+            t.clock += seconds * 1000;
+            t.messages.length = 0;
+            t.logs.length = 0;
+            t.fetched.length = 0;
+            t.gql.length = 0;
+            t.served = t.live('native.invalid', title);
+            return t.W.processM3U8(variantUrl, t.served, t.realFetch);
+        };
+        t.sent = (key) => t.messages.filter((m) => m.key === key);
+        t.vodRequests = () => t.fetched.filter((u) => u.includes('/vod/') || u.includes('vod.invalid')).length + t.gql.filter((g) => g.body.query || g.body.variables.isVod).length;
+        return t;
+    };
+    const seq = (m3u8) => parseInt(m3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)[1]);
+    const urls = (m3u8) => m3u8.split('\n').filter((l) => l && !l.startsWith('#'));
+
+    section('live recording: off (68.24.0)');
+    let t = setup(false);
+    await t.poll('live');
+    let out = await t.poll('Amazon|1');
+    assertEq(t.info.AllBackupsAdLaden, true, 'off: every backup carries ads');
+    assertEq(t.vodRequests(), 0, 'off: nothing is requested for a recording');
+    assert(!out.includes('vod.invalid') && t.info.IsStrippingAdSegments, 'off: the ad is stripped as before');
+    assertEq(t.info.LiveRecording, null, 'off: no lookup');
+    assertEq(t.sent('PauseResumePlayer').length, 0, 'off: the player is not restarted');
+
+    section('live recording: a break without a clean backup (68.24.0)');
+    t = setup(true);
+    await t.poll('live');
+    assertEq(t.vodRequests(), 0, 'no request before an ad');
+    out = await t.poll('Amazon|1');// clock 1004s: the recording has 100 segments, the newest ends at 1000s
+    const lastNative = seq(t.served) + 2;
+    assertDeepEq(urls(out), ['https://vod.invalid/folder/chunked/98.ts', 'https://vod.invalid/folder/chunked/99.ts'], 'the player gets the two newest recorded segments, in the quality it plays');
+    assertEq(seq(out), lastNative + 1, 'numbered right after the last segment it had');
+    assert(out.includes('#EXT-X-TWITCH-ELAPSED-SECS:980.000') && out.includes('#EXT-X-TARGETDURATION:10') && out.includes('#EXT-X-VERSION:3'), 'the header describes the first given segment');
+    assert(!out.includes('EXT-X-PLAYLIST-TYPE') && !out.includes('EXT-X-ENDLIST'), 'it reads as a live playlist');
+    assertDeepEq(t.sent('PauseResumePlayer'), [{ key: 'PauseResumePlayer', liveRecording: true }], 'the player is restarted onto it once');
+    assertEq(t.sent('ReloadPlayer').length, 0, 'no reload');
+    let banner = t.sent('UpdateAdBlockBanner').pop();
+    assert(banner.hasAds && banner.liveRecording === true && banner.allBackupsAdLaden === true && banner.isStrippingAdSegments === false, 'the main thread is told');
+    assert(t.logs.some((l) => l.includes('Playing the live recording') && l.includes('ends 4.0s behind live')), 'the start is logged with the distance to live');
+    const lookup = t.gql.filter((g) => g.body.query)[0];
+    assertDeepEq(lookup.body.variables, { login: 'chan' }, 'the recording is looked up by channel');
+    assertEq(t.gql[0], lookup, 'the lookup starts with the break, before the backup search');
+    const vodToken = t.gql.filter((g) => g.body.variables.isVod)[0];
+    assert(vodToken.body.variables.vodID === '123456' && vodToken.body.variables.isLive === false, 'a normal replay token is requested');
+    assert(lookup.signedOut === true && vodToken.signedOut === true, 'signed out, like the backups');
+    const usher = new URL(t.fetched.find((u) => u.includes('usher.ttvnw.net/vod/')));
+    assertEq(usher.pathname, '/vod/123456.m3u8', 'the recording\'s master playlist');
+    assert(usher.searchParams.get('sig') === 'vod-sig' && usher.searchParams.get('token') === 'vod-token' && usher.searchParams.get('supported_codecs') === 'avc1', 'with its token, H.264 only');
+    assert(!t.logs.some((l) => l.includes('vod-token') || l.includes('vod-sig')), 'no token in the log');
+
+    const base = seq(out) - 98;
+    out = await t.poll('Amazon|1');
+    assertDeepEq(t.gql, [], 'while it plays: no backup search, no new token');
+    assertEq(t.fetched.length, 0, 'the recording is not read again within 4s');
+    assertEq(t.sent('PauseResumePlayer').length, 0, 'no second restart');
+    assertEq(seq(out), base + 98, 'the numbering stays');
+    t.backupsClean = true;
+    out = await t.poll('Amazon|1', 10);// 1016s: 101 segments
+    assertDeepEq(urls(out).map((u) => u.split('/').pop()), ['98.ts', '99.ts', '100.ts'], 'a new segment is appended; a backup that is clean now does not end it');
+    assertEq(seq(out), base + 98, 'the first number still belongs to the same segment');
+    out = await t.poll('Amazon|1', 10);
+    assertDeepEq(urls(out).map((u) => u.split('/').pop()), ['99.ts', '100.ts', '101.ts'], 'the window slides');
+    assertEq(seq(out), base + 99, 'and its first number with it');
+    t.recordingStatus = 500;
+    out = await t.poll('Amazon|1', 5);
+    assertEq(seq(out), base + 99, 'a failed read: the last one is used');
+    t.recordingStatus = 200;
+    t.W.HasTriggeredPlayerReload = true;
+    out = await t.poll('Amazon|1', 5);
+    assertEq(urls(out).length, 2, 'a player reloaded in the break starts on the two newest segments');
+
+    out = await t.poll('live');
+    assert(out.includes('vod.invalid') && t.info.IsShowingAd, 'first clean poll: still the recording');
+    out = await t.poll('live');
+    assert(out.includes('vod.invalid') && t.info.IsShowingAd, 'second clean poll: still the recording');
+    const lastRecorded = seq(out) + urls(out).length - 1;
+    const recordedUntil = T0 + (parseInt(urls(out).pop().split('/').pop()) + 1) * 10000;
+    out = await t.poll('live');
+    assertEq(t.info.IsShowingAd, false, 'third clean poll: the break is over');
+    assertDeepEq(t.sent('ReloadPlayer'), [{ key: 'ReloadPlayer', kind: 'recording-end', endOfBreak: true }], 'the player is reloaded at live, once');
+    assertEq(t.sent('PauseResumePlayer').length, 0, 'and not restarted as well');
+    assertEq(t.info.ActiveLiveRecording, null, 'the recording is over');
+    const freshSeq = (m3u8) => {
+        const starts = m3u8.match(/PROGRAM-DATE-TIME:[^\n]+/g).map((l) => Date.parse(l.substring(18)));
+        const at = starts.findIndex((s) => s >= recordedUntil);
+        return seq(m3u8) + (at === -1 ? starts.length : at);
+    };
+    assert(out.includes('native.invalid'), 'the main stream is served again');
+    assertEq(freshSeq(out), lastRecorded + 1, 'its first segment after the recorded ones goes on with their numbers');
+    const later = await t.poll('live', 4);
+    assertEq(seq(later) - seq(out), 2, 'later polls keep that numbering until the reload');
+    banner = t.sent('UpdateAdBlockBanner').pop();
+    assert(banner.hasAds === false && !banner.liveRecording, 'the banner goes');
+
+    // The next break: the recording found before is used without another lookup
+    t.backupsClean = false;
+    out = await t.poll('Amazon|1', 30);
+    assert(out.includes('vod.invalid'), 'next break: the recording plays again');
+    assertEq(t.gql.filter((g) => g.body.query || g.body.variables.isVod).length, 0, 'next break: no new lookup within 10 minutes');
+
+    section('live recording: only when no backup is clean (68.24.0)');
+    t = setup(true);
+    t.backupsClean = true;
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    assert(out.includes('backup.invalid') && !out.includes('vod.invalid'), 'a clean backup is played, not the recording');
+    assertEq(t.info.ActiveLiveRecording, null, 'the recording does not start');
+    // First poll of a page load: the player has nothing yet
+    t = setup(true);
+    out = await t.poll('Amazon|1');
+    assert(out.includes('vod.invalid'), 'an ad on the first poll: the recording is played');
+    assertEq(t.sent('PauseResumePlayer').length, 0, 'the player starts on it by itself');
+
+    section('live recording: not usable (68.24.0)');
+    const refused = async (change, reason, message) => {
+        const r = setup(true);
+        await r.poll('live');
+        change(r);
+        const text = await r.poll('Amazon|1');
+        assert(!text.includes('vod.invalid') && r.info.ActiveLiveRecording === null, message + ': not played');
+        assert(r.info.IsStrippingAdSegments, message + ': the ad is stripped as without the option');
+        assert(r.logs.some((l) => l.includes(reason)), message + ': the reason is logged');
+        assertEq(r.sent('PauseResumePlayer').length, 0, message + ': no restart');
+        await r.poll('Amazon|1');
+        assertEq(r.vodRequests(), 0, message + ': not asked again on the next poll');
+        return r;
+    };
+    await refused((r) => { r.video = null; }, 'does not record this stream', 'no recording');
+    await refused((r) => { r.video.status = 'RECORDED'; }, 'does not record this stream', 'a finished recording');
+    await refused((r) => { r.token = null; }, 'no token for the recording', 'no token');
+    const subscribersOnly = await refused((r) => { r.masterStatus = 403; }, 'answered HTTP 403', 'subscribers only');
+    subscribersOnly.masterStatus = 200;
+    assert((await subscribersOnly.poll('Amazon|1', 61)).includes('vod.invalid'), 'a failed lookup is repeated after a minute');
+    await refused((r) => { r.master = r.master.replaceAll('avc1', 'hvc1'); }, 'no usable H.264 quality', 'HEVC only');
+    await refused((r) => { r.master = r.master.replaceAll('https://vod.invalid/folder', 'https://x.playlist.ttvnw.net/v1/vod'); }, 'no usable H.264 quality', 'ad-stitched replay playlists only');
+    await refused((r) => { r.recordingStatus = 403; }, 'answered HTTP 403', 'its playlist is refused');
+    await refused((r) => { r.recordingExtra = ['#EXT-X-DATERANGE:ID="stitched-ad-9",CLASS="twitch-stitched-ad"']; }, 'it lists ads', 'ads in it');
+    await refused((r) => { r.recordingExtra = ['#EXT-X-ENDLIST']; }, 'it has ended', 'ended');
+    await refused((r) => { r.recordingExtra = ['#EXT-X-KEY:METHOD=AES-128,URI="k"']; }, 'it is encrypted', 'encrypted');
+    await refused((r) => { r.recordingMap = true; }, 'segment format differs', 'fMP4 for an MPEG-TS stream');
+    await refused((r) => { r.recordingSegments = 0; }, 'has no segments', 'empty');
+    await refused((r) => { r.recordingSegments = 90; }, 's behind live', 'far behind live');
+
+    // It stops growing in the break: back to the search, and not used again in this break
+    t = setup(true);
+    await t.poll('live');
+    await t.poll('Amazon|1');
+    t.recordingSegments = 100;
+    await t.poll('Amazon|1', 29);
+    assert(t.info.ActiveLiveRecording, '29s without a new segment: it goes on');
+    t.backupsClean = true;
+    out = await t.poll('Amazon|1', 5);
+    assert(out.includes('backup.invalid'), 'more than 30s without one: the backup search takes over');
+    assert(t.logs.some((l) => l.includes('Live recording stopped') && l.includes('no new segment')), 'the reason is logged');
+    assertEq(t.sent('PauseResumePlayer').length, 1, 'the player is restarted off it');
+    t.recordingSegments = null;
+    t.backupsClean = false;
+    assert(!(await t.poll('Amazon|1')).includes('vod.invalid'), 'not used again in this break');
+    // Its playlist is gone in the break
+    t = setup(true);
+    await t.poll('live');
+    await t.poll('Amazon|1');
+    t.recordingStatus = 404;
+    assert(!(await t.poll('Amazon|1', 5)).includes('vod.invalid') && !t.info.ActiveLiveRecording, 'HTTP 404 in the break ends it at once');
+
+    section('live recording: formats and slow answers (68.24.0)');
+    // fMP4 stream and recording; the init segment's URL is made absolute
+    t = setup(true);
+    const tsLive = t.live;
+    t.live = (host, title) => tsLive(host, title).replace('#EXT-X-TARGETDURATION:6', '#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI="https://' + host + '/init.mp4"');
+    t.recordingMap = true;
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    assertEq(out.match(/#EXT-X-MAP:URI="([^"]+)"/)?.[1], 'https://vod.invalid/folder/chunked/init-0.mp4', 'fMP4: the init segment is listed with its full address');
+    assert(out.indexOf('#EXT-X-MAP') < out.indexOf('98.ts') && out.match(/#EXT-X-MAP/g).length === 1, 'fMP4: once, before the first segment');
+    // MPEG-TS recording without times
+    t = setup(true);
+    t.recordingDates = false;
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    assert(out.includes('vod.invalid') && t.logs.some((l) => l.includes('at an unknown distance')), 'no times in the recording: played, distance unknown');
+    await t.poll('live');
+    out = await t.poll('live');
+    const lastWithoutTimes = seq(out) + urls(out).length - 1;
+    out = await t.poll('live');
+    assertEq(seq(out), lastWithoutTimes + 1, 'no times: the main stream\'s newest segments follow the recorded ones');
+    // The recording ends inside the main stream's window: only the segments after it count as new
+    t = setup(true);
+    t.recordingLagMs = 0;
+    t.clock = T0 + 992 * 1000;
+    await t.poll('live');
+    await t.poll('Amazon|1');
+    await t.poll('live', 1);
+    out = await t.poll('live', 3);// 1000s: segment 99 has just ended
+    assertEq(urls(out).pop(), 'https://vod.invalid/folder/chunked/99.ts', 'the recording is level with live');
+    const lastLevel = seq(out) + urls(out).length - 1;
+    out = await t.poll('live');// 996s..1002s
+    assertEq(seq(out), lastLevel - 1, 'the two main segments the recording has shown keep used numbers, the third goes on');
+    // HEVC stream: nothing before the codec swap, the recording on the H.264 list
+    t = setup(true);
+    const hevcUrl = 'https://native.invalid/hevc.m3u8';
+    t.info.Urls[hevcUrl] = { Resolution: '1920x1080', FrameRate: 60, Codecs: 'hvc1.1.2.L123', Url: hevcUrl };
+    t.info.ModifiedM3U8 = '#EXTM3U';
+    t.W.StreamInfosByUrl[hevcUrl] = t.info;
+    await t.poll('live');
+    out = await t.W.processM3U8(hevcUrl, t.live('native.invalid', 'Amazon|1'), t.realFetch);
+    assert(!out.includes('vod.invalid') && t.sent('ReloadPlayer').some((m) => m.kind === 'codec-swap'), 'HEVC: the codec swap comes first');
+    t.clock += 2000;
+    await t.W.processM3U8(hevcUrl, t.live('native.invalid', 'Amazon|1'), t.realFetch);
+    assert(t.info.AllBackupsAdLaden && !t.info.ActiveLiveRecording && t.info.LiveRecordingFailedBreak === 0, 'HEVC: a poll before the swapped player arrives does not rule the recording out');
+    out = await t.poll('Amazon|1');
+    assert(out.includes('vod.invalid'), 'HEVC: the recording plays once the player is on H.264');
+    // A quality without a known codec
+    t = setup(true);
+    t.info.Urls[variantUrl].Codecs = '';
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    assert(!out.includes('vod.invalid') && t.logs.some((l) => l.includes('no quality in the codec of the stream')), 'unknown codec: not played');
+    // The lookup is slower than a poll may wait: this poll strips the ad, the next one plays the recording
+    t = setup(true);
+    t.W.LiveRecordingMaxWaitMs = 5;
+    let answer = null;
+    const gqlRequest = t.W.gqlRequest;
+    t.W.gqlRequest = (body, signedOut) => body.query ? new Promise((resolve) => { answer = () => resolve(gqlRequest(body, signedOut)); }) : gqlRequest(body, signedOut);
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    assert(!out.includes('vod.invalid') && t.info.IsStrippingAdSegments, 'slow lookup: the poll does not wait for it');
+    answer();
+    await t.info.LiveRecording.promise;
+    out = await t.poll('Amazon|1');
+    assert(out.includes('vod.invalid'), 'slow lookup: played from the next poll on');
+    assertEq(t.info.IsStrippingAdSegments, false, 'nothing is stripped any more');
+    assertEq(t.info.LastServedBackupM3U8, null, 'the ad-laden backup served before is no numbering reference any more');
+    // The break ends while a poll still reads the recording
+    t = setup(true);
+    await t.poll('live');
+    await t.poll('Amazon|1');
+    t.clock += 5000;
+    let release = null;
+    const slowFetch = (url) => url.includes('vod.invalid') ? new Promise((resolve) => { release = () => resolve(t.realFetch(url)); }) : t.realFetch(url);
+    const pending = t.W.playLiveRecording(t.info, variantUrl, t.live('native.invalid', 'Amazon|1'), slowFetch);
+    t.info.IsShowingAd = false;
+    t.info.ActiveLiveRecording = null;
+    release();
+    assertEq(await pending, null, 'the break ended meanwhile: the late poll gets no recording');
+    assertEq(t.info.ActiveLiveRecording, null, 'and does not start it again');
+
+    section('live recording: main thread (68.24.0)');
+    const main = format.loadMain(['isRecoveryReloadKind', 'adblockBannerText'], {});
+    assertEq(main.isRecoveryReloadKind('recording-end'), true, 'the reload after it also replaces a healthy player');
+    assert(main.adblockBannerText({ hasAds: true, isMidroll: true, allBackupsAdLaden: true, liveRecording: true }).includes('Playing the recording of this stream'), 'the banner says what plays');
+    const restart = /e\.data\.key == 'PauseResumePlayer'\) \{([\s\S]*?)doTwitchPlayerTask\(true, false\);/.exec(format.declarationSource('hookWindowWorker'));
+    assert(restart && /if \(e\.data\.liveRecording && isVideoPresentationHidden\(\)\) \{\s*return;\s*\}/.test(restart[1]), 'a hidden tab is not paused and played');
+    assert(/localStorage\.getItem\('twitchAdSolutions_liveRecordingBackup'\) === 'true'\) \{\s*LiveRecordingBackup = true;/.test(format.source()), 'the option switches it on');
+}
+
+// ============================================================
 // Fork 68.12.2: the real processM3U8 through ad breaks, with mocked token and playlist requests.
 // Field log (v110): a midroll where all five backup types carried ads replayed recovery segments
 // cached 4.7 h earlier in a previous break; every one failed with HTTP 403 and the player showed
@@ -2949,6 +3287,7 @@ for (const format of formats) {
     workerTests(format);
     await mainTests(format);
     await backupTests(format);
+    await liveRecordingTests(format);
     await replayDvrTests(format);
 }
 

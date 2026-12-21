@@ -1,3 +1,21 @@
+## v68.24.0 (2026-12-21)
+
+The second part of the review described under v68.23.4.
+
+### Added
+- **Optional: play the stream's own recording when every backup has ads** (`liveRecordingBackup`, **off by default**). Many channels save their broadcasts, and Twitch writes that recording while the channel is live, without the stitched ads. With the option on, vaft plays it when an ad break has no ad-free backup, instead of holding the picture (field log v133: 57-69 s in three breaks). When the ad is over, the player is reloaded at live.
+  - Switch it on in the browser console on twitch.tv and reload the page: `localStorage.setItem('twitchAdSolutions_liveRecordingBackup', 'true')`. `localStorage.removeItem('twitchAdSolutions_liveRecordingBackup')` switches it off.
+  - Limits: the channel must save its broadcasts publicly (Purple AdBlock could open the recording of 123 of 217 large channels). A recording for subscribers only is not used when Twitch refuses it. It is delayed (Purple AdBlock: about 25 s behind live), so a few seconds may repeat at the start, and at the end the picture jumps to live.
+  - Not used when the recording lists ads, has another video format than the stream, is more than 60 s behind or stops growing; vaft then goes on as without the option.
+  - Without the option nothing changes: no extra request, and the same handling of every ad break.
+  - Log lines: `Live recording found` / `Live recording not available — …`, `Playing the live recording — …`, `Ad break over after …s on the live recording`.
+  - Idea and measurements: [Purple AdBlock](https://github.com/arthurbolsoni/Purple-adblock/blob/94d1518/docs/findings/2026-12-10-archive-fallback.md) 2.10.0 (arthurbolsoni/Purple-adblock@94d1518). TTV-AB 42.0.0 (GosuDRM/TTV-AB) does the same; the lookup of the recording follows it. The code is our own.
+
+  Not tested on twitch.tv yet, which is why it has to be switched on.
+
+### Tests
+- 2125 checks: the option off (no request, no change), a whole break on the recording (start, numbering, new segments, reload in the break, end), a clean backup (recording not used), 13 reasons not to use a recording, one that stops growing or disappears in the break, slow answers, HEVC streams and the banner. Each change was checked by reverting it (48 reverts, each fails a test).
+
 ## v68.23.4 (2026-12-21)
 
 This version and the next one come from a second look at the project's open points and older field logs with a newer AI model (Claude Opus 5.6).

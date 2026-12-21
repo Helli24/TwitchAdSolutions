@@ -1,3 +1,18 @@
+## v68.23.4 (2026-12-21)
+
+This version and the next one come from a second look at the project's open points and older field logs with a newer AI model (Claude Opus 5.6).
+
+### Fixed
+- **The mini-player backup is found right away again on mid-stream ads.** When Twitch's mini player (picture-by-picture) was the clean backup of the previous break, vaft tries it right after the 360p backup (68.16.2). A field log (v133, 19 mid-stream ads on one channel) shows that this did not work when it was needed: the 360p backup kept from the break before is ad-free for the first 2-9 s of a new break, playing it cleared the memory, and once it got its ad vaft tried five other types first. That happened in 14 of 14 such breaks and took 2.9-4.5 s each time. The memory is now set once, at the end of a break, from the clean backup that was played last. The log line `Picture-by-picture probed right after autoplay — it was the clean backup in the previous break` therefore no longer appears in the same break.
+
+### Changed
+- **Shorter backup search on mid-stream ads** (`quickMidrollSearch`). In the same log none of the four web player types (`site`, `popout`, `mobile_web`, `embed`) was ad-free in any search, and the signed-in mini player was the clean one in 15 of 19 breaks, but vaft tried every type signed out before any signed-in one: the longest search took 7.5 s and 16 token requests, and the picture stood for about 5 s. Purple AdBlock measured the same pattern on 19 channels ([ad census](https://github.com/arthurbolsoni/Purple-adblock/blob/94d1518/docs/findings/2026-12-11-ad-census.md): signed in, the web types were clean in 0 of 27 mid-stream breaks, the Android types and the mini player in 26). On a mid-stream ad vaft now tries 360p, `site-android` and the mini player first, then every signed-in type, then the remaining signed-out ones. No type is dropped, and the ad when you open a channel is searched as before unless Twitch labels it a mid-stream ad. A backup type that worked before (`pinBackupPlayerType`) or is playing ad-free keeps its place. Set `twitchAdSolutions_quickMidrollSearch` to `false` for the old order.
+
+This does not help when every backup really has ads.
+
+### Tests
+- 1795 checks: the probe order (pinned and active types, prerolls, the opt-out), the field log's break replayed twice (clean 360p first, then only the mini player clean), signed-out and signed-in types in one search, a clean type in the last part, every type with ads (each requested once, no new token on the next check), and the search right after a reload. Each change was checked by reverting it (17 reverts, each fails a test).
+
 ## v68.23.3 (2026-12-20)
 
 ### Added

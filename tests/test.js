@@ -57,7 +57,7 @@ function workerTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
-        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
+        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
@@ -616,7 +616,7 @@ async function mainTests(format) {
     const serializedNames = [...blobSource.matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map((m) => m[1]);
     assert(serializedNames.length >= 20, 'finds the functions serialized into the worker blob (' + serializedNames.length + ')');
     assertDeepEq(serializedNames.filter((name) => !format.hasDeclaration(name)), [], 'every function serialized into the worker blob is declared');
-    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe']) {
+    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe']) {
         assert(serializedNames.includes(name), name + ' is serialized into the worker blob');
     }
     const injectedOptions = [...blobSource.matchAll(/^\s*(\w+) = \$\{(\w+)\};/gm)];
@@ -1510,7 +1510,7 @@ async function mainTests(format) {
 async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
-        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
+        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];
@@ -1580,6 +1580,7 @@ async function backupTests(format) {
 
     W.AndroidBackups = false;// the sections before 68.17.0 describe the order without the Android types; tested in their own section
     W.SwitchBackupLogin = false;// the sections before 68.21.0 describe one kind of backup token; tested in their own section
+    W.QuickMidrollSearch = false;// the next two sections describe the full order; the midroll order is tested in its own section (68.23.4)
     section('picture-by-picture backup (68.12.2)');
     // Autoplay clean (the usual case): picture-by-picture is never requested
     let info = newTrackedStream();
@@ -1655,6 +1656,7 @@ async function backupTests(format) {
     info = newTrackedStream();
     assertEq(info.SignedInBackupFallback, false, 'a new stream starts signed out again');
 
+    W.QuickMidrollSearch = true;
     section('signed-in backups when every signed-out one has ads (68.21.0, SwitchBackupLogin)');
     const swapInfo68210 = W.createStreamInfo('chan', '', '');
     const outCaches = [swapInfo68210.BackupEncodingsM3U8Cache, swapInfo68210.BackupSessionStartedAt, swapInfo68210.BackupSessionAdSince, swapInfo68210.BackupSessionReplacedAt];
@@ -1726,7 +1728,9 @@ async function backupTests(format) {
     info.LastPlayerReload = 0;
     W.switchBackupLogin(info);
     adTypes = new Set(['autoplay-in', 'site-in']);
+    W.QuickMidrollSearch = false;
     await W.processM3U8(variantUrl, nativeAds(9170), realFetch);
+    W.QuickMidrollSearch = true;
     assertEq(info.ActiveBackupPlayerType, 'popout', 'signed in: the first clean signed-in type is committed');
     assert(info.LoggedBackupAdsByType.has('autoplay') && info.LoggedBackupAdsByType.has('site'), 'signed-in types with ads count for the contamination reorder');
     await breakEnd(info, 9180);
@@ -1953,8 +1957,9 @@ async function backupTests(format) {
     adTypes = new Set(allSourceTypes);
     await W.processM3U8(variantUrl, nativeAds(8500), trackingFetch);
     assertEq(info.ActiveBackupPlayerType, 'picture-by-picture', 'break 1: picture-by-picture is the clean backup');
-    assertEq(info.LastBreakPictureByPictureWon, true, 'break 1: remembered');
+    assertEq(info.LastBreakPictureByPictureWon, false, 'break 1: not a previous break yet (68.23.4)');
     await breakEnd(info, 8510);
+    assertEq(info.LastBreakPictureByPictureWon, true, 'break 1: remembered at its end');
     info.LastPlayerReload = 0;// outside the post-reload minimal-requests window
     hostsFetched.length = 0;
     logs.length = 0;
@@ -1969,8 +1974,8 @@ async function backupTests(format) {
     adTypes = new Set(['site', 'popout', 'mobile_web', 'embed']);
     await W.processM3U8(variantUrl, nativeAds(8700), trackingFetch);
     assertEq(info.ActiveBackupPlayerType, 'autoplay', 'break 3: a clean autoplay is committed');
-    assertEq(info.LastBreakPictureByPictureWon, false, 'break 3: the fast path ends');
     await breakEnd(info, 8710);
+    assertEq(info.LastBreakPictureByPictureWon, false, 'break 3: autoplay was clean to the end, the fast path ends');
     info.LastPlayerReload = 0;// outside the post-reload minimal-requests window
     // A clean site-PS4 at a preroll leaves the flag as it is (it does not help on midrolls)
     info.LastBreakPictureByPictureWon = true;
@@ -1978,18 +1983,158 @@ async function backupTests(format) {
     W.fetch = async () => ({ blob: async () => null });
     await W.processM3U8(variantUrl, mediaPlaylist('native.invalid', 8800, ['Amazon|1', 'Amazon|1', 'Amazon|1'], 'PREROLL'), trackingFetch);
     assertEq(info.ActiveBackupPlayerType, 'site-PS4', 'preroll: site-PS4 is committed');
-    assertEq(info.LastBreakPictureByPictureWon, true, 'a site-PS4 commit leaves the flag as it is');
     await breakEnd(info, 8810);
+    assertEq(info.LastBreakPictureByPictureWon, true, 'a break played on site-PS4 leaves the flag as it is');
     info.LastPlayerReload = 0;// outside the post-reload minimal-requests window
     // Opt-out (FastAutoplayFirstTry=false): the usual order
     W.FastAutoplayFirstTry = false;
+    W.QuickMidrollSearch = false;
     info.LastBreakPictureByPictureWon = true;
     hostsFetched.length = 0;
     await W.processM3U8(variantUrl, nativeAds(8900), trackingFetch);
     assertEq(hostsFetched.filter((h) => h !== 'usher').pop(), 'picture-by-picture', 'opt-out: picture-by-picture is probed last');
     assert(hostsFetched.includes('site'), 'opt-out: the Source types are probed first');
     W.FastAutoplayFirstTry = true;
+    W.QuickMidrollSearch = true;
     await breakEnd(info, 8910);
+
+    section('midroll probe order (68.23.4, QuickMidrollSearch)');
+    const orderInfo = W.createStreamInfo('chan', '', '');
+    orderInfo.IsMidroll = true;
+    const fullOrder = ['autoplay', 'site-android', 'site', 'popout', 'mobile_web', 'embed', 'picture-by-picture', 'picture-by-picture-android'];
+    let order = [...fullOrder];
+    assertEq(W.moveLateMidrollTypesBack(orderInfo, order), 3, 'midroll: three types come first');
+    assertDeepEq(order, ['autoplay', 'site-android', 'picture-by-picture', 'site', 'popout', 'mobile_web', 'embed', 'picture-by-picture-android'], 'midroll: the web types and picture-by-picture-android go last, nothing is dropped');
+    order = [...fullOrder];
+    orderInfo.PinnedBackupPlayerType = 'popout';
+    assertEq(W.moveLateMidrollTypesBack(orderInfo, order), 4, 'a pinned web type stays with the first ones');
+    assertDeepEq(order.slice(0, 4), ['autoplay', 'site-android', 'popout', 'picture-by-picture'], 'a pinned web type keeps its place');
+    orderInfo.PinnedBackupPlayerType = null;
+    orderInfo.ActiveBackupPlayerType = 'site';
+    order = ['site', 'autoplay', 'popout'];
+    orderInfo.ActiveBackupWasClean = true;
+    W.moveLateMidrollTypesBack(orderInfo, order);
+    assertDeepEq(order, ['site', 'autoplay', 'popout'], 'the clean active backup stays first');
+    orderInfo.ActiveBackupWasClean = false;
+    W.moveLateMidrollTypesBack(orderInfo, order);
+    assertDeepEq(order, ['autoplay', 'site', 'popout'], 'an ad-laden active web type goes back');
+    order = ['site', 'popout'];
+    assertEq(W.moveLateMidrollTypesBack(orderInfo, order), 2, 'only web types in the list: all are probed as before');
+    orderInfo.IsMidroll = false;
+    order = [...fullOrder];
+    assertEq(W.moveLateMidrollTypesBack(orderInfo, order), 8, 'preroll: the whole list counts as first');
+    assertDeepEq(order, fullOrder, 'preroll: the order is unchanged');
+    W.QuickMidrollSearch = false;
+    orderInfo.IsMidroll = true;
+    W.moveLateMidrollTypesBack(orderInfo, order);
+    assertDeepEq(order, fullOrder, 'opt-out: the order is unchanged');
+    W.QuickMidrollSearch = true;
+
+    // Field log 16.12. (v133, 14 breaks): the kept autoplay session is clean for the first polls of a midroll, then every
+    // type but picture-by-picture has ads. Autoplay's commit cleared the picture-by-picture flag.
+    W.AndroidBackups = true;
+    const everyType = [...allSourceTypes, 'site-android', 'picture-by-picture', 'picture-by-picture-android'];
+    info = newTrackedStream();
+    for (const start of [12000, 12100]) {
+        info.LastPlayerReload = 0;
+        adTypes = new Set();
+        await W.processM3U8(variantUrl, nativeAds(start), trackingFetch);
+        assertEq(info.ActiveBackupPlayerType, 'autoplay', start + ': autoplay is clean on the first poll');
+        adTypes = new Set(everyType.filter((t) => t !== 'picture-by-picture'));
+        hostsFetched.length = 0;
+        logs.length = 0;
+        await W.processM3U8(variantUrl, nativeAds(start + 1), trackingFetch);
+        assertEq(info.ActiveBackupPlayerType, 'picture-by-picture', start + ': picture-by-picture is committed once autoplay has ads');
+        assertDeepEq(hostsFetched.filter((h) => h !== 'usher'), start === 12000 ? ['autoplay', 'site-android', 'picture-by-picture'] : ['autoplay', 'picture-by-picture'],
+            start + (start === 12000 ? ': found without the web types' : ': the previous break is remembered past the clean autoplay poll'));
+        await breakEnd(info, start + 10);
+        assertEq(info.LastBreakPictureByPictureWon, true, start + ': remembered for the next break');
+    }
+    // The break's last polls have ads everywhere: the ad-laden last resort does not count as the clean backup
+    info.LastPlayerReload = 0;
+    adTypes = new Set(everyType.filter((t) => t !== 'picture-by-picture'));
+    await W.processM3U8(variantUrl, nativeAds(12150), realFetch);
+    adTypes = new Set(everyType);
+    await W.processM3U8(variantUrl, nativeAds(12151), realFetch);
+    info.ActiveBackupPlayerType = 'embed';
+    await W.processM3U8(variantUrl, nativeAds(12152), realFetch);
+    assertEq(info.ActiveBackupPlayerType, 'embed', 'an ad-laden embed is the active backup at the end');
+    await breakEnd(info, 12160);
+    assertEq(info.LastBreakPictureByPictureWon, true, 'an ad-laden last resort does not end the fast path');
+    // Right after a reload the search starts at a fixed place in the full order
+    W.LowQualityFirst = false;
+    const firstProbes = [];
+    for (const quick of [true, false]) {
+        W.QuickMidrollSearch = quick;
+        info = newTrackedStream();
+        info.LastPlayerReload = Date.now();
+        adTypes = new Set();
+        requested.length = 0;
+        await W.processM3U8(variantUrl, nativeAds(12170), realFetch);
+        firstProbes.push(requested[0]);
+        await breakEnd(info, 12180);
+    }
+    W.QuickMidrollSearch = true;
+    W.LowQualityFirst = true;
+    assertDeepEq(firstProbes, ['mobile_web', 'mobile_web'], 'post-reload minimal requests: the first probe is unchanged');
+    // Both kinds of token: first types signed out, then every type signed in, then the signed-out rest
+    W.SwitchBackupLogin = true;
+    markSignedIn = true;
+    const probes = () => requested.map((t, i) => t + (requestedSignedOut[i] ? '' : '-in'));
+    const quickTypes = ['autoplay', 'site-android', 'picture-by-picture'];
+    const lateTypes = ['site', 'popout', 'mobile_web', 'embed', 'picture-by-picture-android'];
+    info = newTrackedStream();
+    adTypes = new Set([...everyType, 'autoplay-in', 'site-android-in']);
+    requested.length = 0;
+    requestedSignedOut.length = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(12200), realFetch);
+    assertDeepEq(probes(), [...quickTypes, ...quickTypes.map((t) => t + '-in')], 'signed-in picture-by-picture clean: found after 6 tokens instead of 14');
+    assert(out.includes('picture-by-picture-in.backup.invalid/live-'), 'the player gets the signed-in picture-by-picture segments');
+    assertEq(info.SignedInBackupMode, true, 'the stream starts signed in from now on');
+    await breakEnd(info, 12210);
+    // Only a signed-out web type is clean: found in the last part, and it is no win of the other kind
+    info = newTrackedStream();
+    adTypes = new Set([...everyType.filter((t) => t !== 'popout'), ...everyType.map((t) => t + '-in')]);
+    requested.length = 0;
+    requestedSignedOut.length = 0;
+    logs.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(12300), realFetch);
+    assertDeepEq(probes(), [...quickTypes, ...[...quickTypes, ...lateTypes].map((t) => t + '-in'), 'site', 'popout'], 'the signed-out rest comes after every signed-in type');
+    assertEq(info.ActiveBackupPlayerType, 'popout', 'a clean signed-out web type is still found');
+    assert(out.includes('popout.backup.invalid/live-'), 'the player gets its segments');
+    assertEq(info.ActiveBackupSignedOut, true, 'it is a signed-out backup');
+    assertEq(info.SignedInBackupMode, false, 'the stream stays signed out');
+    assertEq(info.AllBackupsAdLaden, false, 'not every backup carries ads');
+    assert(logs.some((l) => l.includes('Signed-in backups have ads too — staying with signed-out')), 'the return is logged');
+    assert(!logs.some((l) => l.includes('is clean where every')), 'no win of the other kind is logged');
+    await breakEnd(info, 12310);
+    // Everything has ads: every type of both kinds once, the search ends on the stream's own kind
+    info = newTrackedStream();
+    adTypes = new Set([...everyType, ...everyType.map((t) => t + '-in')]);
+    requested.length = 0;
+    requestedSignedOut.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(12400), realFetch);
+    assertDeepEq(probes(), [...quickTypes, ...[...quickTypes, ...lateTypes].map((t) => t + '-in'), ...lateTypes], 'all ad-laden: every type of both kinds is requested once');
+    assertEq(info.SignedInBackupMode, false, 'all ad-laden: the stream stays signed out');
+    assertEq(info.ActiveBackupPlayerType, 'embed', 'all ad-laden: the last resort is embed as before');
+    assert(!out.includes('-in.backup.invalid'), 'all ad-laden: the last resort is a signed-out playlist');
+    assertEq(info.AllBackupsAdLaden, true, 'all ad-laden: the break is marked');
+    requested.length = 0;
+    out = await W.processM3U8(variantUrl, nativeAds(12401), realFetch);
+    assertEq(requested.length, 0, 'all ad-laden, next poll: no new token');
+    assertEq(info.ActiveBackupPlayerType, 'embed', 'all ad-laden, next poll: the active backup stays');
+    assert(!out.includes('-in.backup.invalid'), 'all ad-laden, next poll: still the signed-out playlist');
+    await breakEnd(info, 12410);
+    // Signed-out only: the late types follow in the same kind
+    W.SwitchBackupLogin = false;
+    info = newTrackedStream();
+    requested.length = 0;
+    await W.processM3U8(variantUrl, nativeAds(12500), realFetch);
+    assertDeepEq(requested, [...quickTypes, ...lateTypes], 'one kind of token: the late types follow directly');
+    await breakEnd(info, 12510);
+    markSignedIn = false;
+    W.AndroidBackups = false;
 
     section('ad-laden backup sessions (68.13.0)');
     // Field logs since Nov 24: every backup type carries ads, each new backup session is in its own preroll

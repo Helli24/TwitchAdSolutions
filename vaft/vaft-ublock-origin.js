@@ -37,8 +37,8 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 141;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.24.1';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 142;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.24.2';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -1906,12 +1906,20 @@ twitch-videoad.js text/javascript
         lookup.promise = (async () => {
             let reason = '';
             try {
-                const signedOut = useSignedOutBackupToken(streamInfo);
+                // Fork (68.24.2): always signed out, whatever kind of token the backups use. Field log 23.12. (v140): the lookup found
+                // the recording in every signed-out try and in none of five signed-in ones. TTV-AB asks without a login too.
+                const signedOut = true;
                 const videoResponse = await request(gqlRequest({
                     query: 'query($login: String!) { user(login: $login) { stream { archiveVideo { id status } } } }',
                     variables: { login: streamInfo.ChannelName }
                 }, signedOut), 'the recording lookup');
-                const video = (await videoResponse.json())?.data?.user?.stream?.archiveVideo;
+                const answer = await videoResponse.json();
+                const stream = answer?.data?.user?.stream;
+                if (!stream) {
+                    const message = answer?.errors?.[0]?.message || answer?.message;
+                    throw new Error(message ? 'the recording lookup was refused: ' + String(message).substring(0, 200) : 'Twitch lists no running stream for the channel');
+                }
+                const video = stream.archiveVideo;
                 if (video?.status !== 'RECORDING' || !/^\d+$/.test(String(video.id))) {
                     throw new Error('the channel does not record this stream');
                 }

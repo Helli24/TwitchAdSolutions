@@ -1,3 +1,20 @@
+## v68.24.1 (2026-12-23)
+
+Only the optional live recording (`liveRecordingBackup`, off by default) changes. Without the option every ad break is handled as before.
+
+### Changed
+- **The live recording starts sooner.** The first field log with the option on (v140, a mid-stream ad of about 200 s) shows that the recording was found after 0.7 s but only played after 20 s: the 360p backup was ad-free for about 6 s, then vaft probed every player type with both kinds of token for 13 s, all with ads, and the picture stood for about 10 s. When the recording is ready, a mid-stream search now stops as soon as the likely types (360p, `site-android`, the mini player, and `site-PS4` right after opening a channel) carry ads both signed out and signed in. In that log this would have been about 7 s sooner. The price: an ad-free `site`, `popout`, `mobile_web`, `embed` or `picture-by-picture-android` would be missed. In the field log behind v68.23.4 (19 mid-stream ads) none of the four web types was ad-free in any search. Without a usable recording every type is probed as before.
+- **Back to live sooner.** vaft waits for three ad-free playlists before it ends a break. The recording has 10 s segments, and the player seems to ask for it only about every 10 s, so that took about 20 s longer than needed. On the recording, one playlist is now enough when Twitch marks the stream live after the last ad with at least 8 s of live video behind it, otherwise two at least 4 s apart.
+
+### Fixed
+- A player that was already paused because its buffer had run empty could miss the switch to the recording, without any log line. It is now started. A player that you paused stays paused.
+
+### Added
+- Log lines for the option: `Backup search stopped after … — the likely types carry ads and the live recording is ready`, `Live recording: …` (what happened to the player at the switch), a playback diagnostic for the first 20 s of the recording, and the number of playlist polls at the end.
+
+### Tests
+- 2253 checks: which types are probed with and without a recording, one kind of token only, a clean signed-in type, an unreadable recording, prerolls, the end of the break (polls 10 s apart, returning ads, the live marker) and the restart of a running, stuck, paused or hidden player. Each change was checked by reverting it (35 reverts, each fails a test).
+
 ## v68.24.0 (2026-12-21)
 
 The second part of the review described under v68.23.4.

@@ -37,8 +37,8 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 140;// Used to prevent conflicts with outdated versions of the scripts
-    const ourTwitchAdSolutionsVersionName = '68.24.0';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
+    const ourTwitchAdSolutionsVersion = 141;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersionName = '68.24.1';// Fork (68.21.1): the release version, shown in the loading line (same as @version and vaft/version.json)
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersionName + ' (' + ourTwitchAdSolutionsVersion + ') loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -478,6 +478,7 @@ twitch-videoad.js text/javascript
                     ${getBackupSwitchAlignment.toString()}
                     ${keepActiveCleanBackupFirst.toString()}
                     ${moveLateMidrollTypesBack.toString()}
+                    ${isLiveRecordingReady.toString()}
                     ${noteServedSegments.toString()}
                     ${noteSegmentFetch.toString()}
                     ${armReloadPositionProbe.toString()}
@@ -672,8 +673,8 @@ twitch-videoad.js text/javascript
                     } else if (e.data.key == 'RecentRequests') {
                         logAdWatchdogWorkerRequests(e.data.value);
                     } else if (e.data.key == 'PauseResumePlayer') {
-                        // Fork (68.24.0): in a hidden tab a pause/play leaves the player paused (#61); it then takes the next segments as they come
-                        if (e.data.liveRecording && isVideoPresentationHidden()) {
+                        if (e.data.liveRecording) {
+                            restartPlayerForLiveRecording();
                             return;
                         }
                         doTwitchPlayerTask(true, false);
@@ -1489,6 +1490,13 @@ twitch-videoad.js text/javascript
         playerTypesToTry.splice(0, playerTypesToTry.length, ...quick, ...late);
         return quick.length;
     }
+    // Fork (68.24.1, LiveRecordingBackup, worker-serialized): the live recording is ready to play, so the backup search may leave
+    // out the player types it probes last (moveLateMidrollTypesBack). Field log 23.12. (v140): the recording was known after 0.7s,
+    // but probing every type of both kinds took 13s and the picture stood for about 10s before it started.
+    function isLiveRecordingReady(streamInfo, resolution) {
+        return LiveRecordingBackup && !!streamInfo.LiveRecording?.master && streamInfo.LiveRecordingFailedBreak !== streamInfo.AdBreakStartedAt &&
+            videoCodecFamily(resolution.Codecs) === 'avc';
+    }
     // Fork (68.23.2, reload position diagnostic, worker-serialized): remembers the PROGRAM-DATE-TIME of every segment in
     // a playlist handed to the player, so noteSegmentFetch can tell which second of the stream a segment request is.
     function noteServedSegments(m3u8) {
@@ -2112,6 +2120,7 @@ twitch-videoad.js text/javascript
                 base: null,// number of the recording's first segment, kept for the whole break
                 join: null,// index of the first segment the player starts on; null = the newest ones
                 count: parsed.segments.length,
+                polls: 0,// playlists handed to the player, for the log (68.24.1)
                 grownAt: Date.now(),
                 lastNumber: -1,
                 lastEnd: NaN
@@ -2123,6 +2132,7 @@ twitch-videoad.js text/javascript
                 postMessage({ key: 'PauseResumePlayer', liveRecording: true });
             }
         }
+        active.polls++;
         streamInfo.LastServedBackupM3U8 = null;
         streamInfo.IsStrippingAdSegments = false;
         streamInfo.ConsecutiveAllStrippedPolls = 0;
@@ -2147,7 +2157,7 @@ twitch-videoad.js text/javascript
         const first = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1]);
         const starts = (textStr.match(/#EXT-X-PROGRAM-DATE-TIME:[^\n]+/g) || []).map((tag) => Date.parse(tag.substring(25)));
         const count = (textStr.match(/#EXTINF/g) || []).length;
-        console.log('[AD DEBUG] Ad break over after ' + Math.round((Date.now() - active.startedAt) / 1000) + 's on the live recording — reloading the player at live');
+        console.log('[AD DEBUG] Ad break over after ' + Math.round((Date.now() - active.startedAt) / 1000) + 's on the live recording (' + active.polls + ' playlist polls) — reloading the player at live');
         if (isNaN(first)) {
             return textStr;
         }
@@ -2711,6 +2721,11 @@ twitch-videoad.js text/javascript
                     }
                 };
                 for (let playerTypeIndex = startIndex; !backupM3u8; playerTypeIndex++) {
+                    // Fork (68.24.1): the likely types carry ads with every kind of token this search may use
+                    if (playerTypeIndex >= homeTypes && homeTypes < playerTypesToTry.length && (loginSwitched || !backupSearch || !mayTryOtherBackupLogin(streamInfo)) && isLiveRecordingReady(streamInfo, currentResolution)) {
+                        console.log('[AD DEBUG] Backup search stopped after ' + (Date.now() - backupSearchStart) + 'ms — the likely types carry ads and the live recording is ready; not probed: ' + playerTypesToTry.slice(playerTypeIndex).join(', ') + ' (LiveRecordingBackup)');
+                        break;
+                    }
                     if (loginSwitched && !loginReturned && playerTypeIndex >= playerTypesToTry.length && homeTypes < playerTypesToTry.length) {
                         // Fork (68.23.4): the other kind had ads too; the stream's kind still has its late types to probe
                         returnFromOtherLogin();
@@ -3206,7 +3221,11 @@ twitch-videoad.js text/javascript
             // probes and bumped to 3 in v6.6.7 ("Ad-End Re-Entry Stability") — Twitch can
             // serve a clean playlist mid-break before re-injecting markers, and 2 polls
             // (~4s) wasn't always enough to ride out the bounce.
-            if (streamInfo.CleanPlaylistCount >= 3 || !hasLiveSegments || slowPathReady) {
+            // Fork (68.24.1): on the live recording (10s segments) the player seems to poll only every 10s, so three polls kept it there
+            // about 20s longer. There, one poll is enough when Twitch marks the stream live after the last ad (at least 4 live
+            // segments, 8s), otherwise two clean polls at least 4s apart, the time three polls take on the main stream.
+            const recordingEndReady = !!streamInfo.ActiveLiveRecording && (streamInfo.LiveMarkerCleanPolls > 0 || (streamInfo.CleanPlaylistCount >= 2 && elapsedSinceCandidate >= 4000));
+            if (streamInfo.CleanPlaylistCount >= 3 || !hasLiveSegments || slowPathReady || recordingEndReady) {
                 if (slowPathReady && streamInfo.CleanPlaylistCount < 3) {
                     console.log('[AD DEBUG] Slow-path ad-end escalation — ' + (streamInfo.AdEndBounceCount || 0) + ' marker bounces, ' + (elapsedSinceCandidate / 1000).toFixed(1) + 's since first clean poll');
                 }
@@ -3706,6 +3725,7 @@ twitch-videoad.js text/javascript
         recoveryReloadUsed: false,
         userPauseIntent: false,
         loggedPauseIntent: false,
+        pausedByEmptyBuffer: false,// Fork (68.24.1): the last pause of the player's <video> came from an empty buffer in an ad break
         weJustPaused: 0,
         inAdBreak: false,
         vaftEverUnmuted: false,
@@ -3723,8 +3743,12 @@ twitch-videoad.js text/javascript
     // frames: a playhead that advances (audio clock running) while totalVideoFrames does not is a
     // frozen picture with sound, which the playhead check alone cannot see. Logging only.
     let switchDiagTimer = null;
+    let switchDiagFinish = null;
     function startSwitchPlaybackDiag(label) {
         if (switchDiagTimer) {
+            if (label === 'live recording') {
+                switchDiagFinish();// Fork (68.24.1): the 'ad start' samples show the freeze before the recording
+            }
             clearInterval(switchDiagTimer);
             switchDiagTimer = null;
         }
@@ -3743,6 +3767,15 @@ twitch-videoad.js text/javascript
         let pictureRunMs = 0;
         let longestPictureRunMs = 0;
         const trail = [];
+        const finish = switchDiagFinish = () => {
+            clearInterval(switchDiagTimer);
+            switchDiagTimer = null;
+            console.log('[AD DEBUG] Playback diag (' + label + ') — frozen ' + (frozenMs / 1000).toFixed(2) + 's of ' + Math.min(Math.round((Date.now() - startedAt) / 1000), 20) + 's, longest freeze ' + (longestRunMs / 1000).toFixed(2) + 's' +
+                (firstResumeMs !== null ? ', playhead moving again at +' + (firstResumeMs / 1000).toFixed(2) + 's' : '') +
+                ', min buffer ahead ' + (minAhead === Infinity ? 'n/a' : minAhead.toFixed(2) + 's') +
+                ', picture frozen while playhead moved ' + (pictureFrozenMs / 1000).toFixed(2) + 's (longest ' + (longestPictureRunMs / 1000).toFixed(2) + 's)');
+            console.log('[AD DEBUG] Playback diag trail (' + label + ', time:readyState/bufferAhead/framesDecodedSinceLastSample[P=paused]): ' + trail.join(' '));
+        };
         switchDiagTimer = setInterval(() => {
             ticks++;
             const elapsed = Date.now() - startedAt;
@@ -3795,13 +3828,7 @@ twitch-videoad.js text/javascript
                 trail.push((elapsed / 1000).toFixed(1) + 's:no-video');
             }
             if (elapsed >= 20000) {
-                clearInterval(switchDiagTimer);
-                switchDiagTimer = null;
-                console.log('[AD DEBUG] Playback diag (' + label + ') — frozen ' + (frozenMs / 1000).toFixed(2) + 's of 20s, longest freeze ' + (longestRunMs / 1000).toFixed(2) + 's' +
-                    (firstResumeMs !== null ? ', playhead moving again at +' + (firstResumeMs / 1000).toFixed(2) + 's' : '') +
-                    ', min buffer ahead ' + (minAhead === Infinity ? 'n/a' : minAhead.toFixed(2) + 's') +
-                    ', picture frozen while playhead moved ' + (pictureFrozenMs / 1000).toFixed(2) + 's (longest ' + (longestPictureRunMs / 1000).toFixed(2) + 's)');
-                console.log('[AD DEBUG] Playback diag trail (' + label + ', time:readyState/bufferAhead/framesDecodedSinceLastSample[P=paused]): ' + trail.join(' '));
+                finish();
             }
         }, tickMs);
     }
@@ -4152,6 +4179,7 @@ twitch-videoad.js text/javascript
                 if (video && !video.__tasIntentHooked) {
                     video.__tasIntentHooked = true;
                     video.addEventListener('pause', () => {
+                        playerBufferState.pausedByEmptyBuffer = isEmptyBufferPause(video, Date.now());
                         if (!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000) {
                             playerBufferState.userPauseIntent = true;
                         }
@@ -4724,6 +4752,38 @@ twitch-videoad.js text/javascript
         return reloadKind === 'worker-recovery' || reloadKind === 'untracked-ads' || reloadKind === 'error-recovery' || reloadKind === 'codec-swap' || reloadKind === 'recording-end';
     }
     // Pause/play or fully reload the Twitch player, preserving quality/volume settings
+    // Fork (68.24.1): whether a pause of the player's <video> in an ad break came from an empty buffer (Twitch's player pauses
+    // it while it waits for video, field log 23.12.) and not from the user. Main thread.
+    function isEmptyBufferPause(video, now) {
+        const ahead = getBufferAhead(video);
+        return playerBufferState.inAdBreak && ahead !== null && ahead < 0.5 && now - playerBufferState.lastUserInputAt > 1500;
+    }
+    // Fork (68.24.1, LiveRecordingBackup): restarts the player when the worker switches it to or off the live recording.
+    // doTwitchPlayerTask drops a pause/play for a paused player without a log line; a player that is paused because its buffer
+    // ran empty is started here, one the user paused stays paused. Main thread.
+    function restartPlayerForLiveRecording() {
+        // In a hidden tab a pause/play leaves the player paused (#61); it then takes the next segments as they come
+        if (isVideoPresentationHidden()) {
+            console.log('[AD DEBUG] Live recording: the tab is hidden — the player is not restarted');
+            return;
+        }
+        const player = getPlayerAndState()?.player;
+        if (player && (player.isPaused() || player.core?.paused)) {
+            if (playerBufferState.userPauseIntent && !playerBufferState.pausedByEmptyBuffer) {
+                console.log('[AD DEBUG] Live recording: the user paused the player — it stays paused');
+                return;
+            }
+            console.log('[AD DEBUG] Live recording: the player is paused with an empty buffer or by vaft — starting it');
+            playerBufferState.userPauseIntent = false;
+            playerBufferState.weJustPaused = Date.now();
+            playerBufferState.lastFixTime = Date.now();
+            try { player.play()?.catch?.(() => {}); } catch {}
+        } else {
+            console.log('[AD DEBUG] Live recording: restarting the player (pause/play)');
+            doTwitchPlayerTask(true, false);
+        }
+        startSwitchPlaybackDiag('live recording');
+    }
     function doTwitchPlayerTask(isPausePlay, isReload, reloadKind) {
         const playerAndState = getPlayerAndState();
         if (!playerAndState) {

@@ -57,7 +57,7 @@ function workerTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getServerTimeFromM3u8',
         'replaceServerTimeInM3u8', 'getStreamUrlForResolution', 'stripAdSegments', 'createStreamInfo',
-        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
+        'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'isLiveRecordingReady', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'pruneStreamInfos', 'videoCodecFamily', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const newStreamInfo = (overrides) => Object.assign(W.createStreamInfo('test', '', {}), overrides);
@@ -616,7 +616,7 @@ async function mainTests(format) {
     const serializedNames = [...blobSource.matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map((m) => m[1]);
     assert(serializedNames.length >= 20, 'finds the functions serialized into the worker blob (' + serializedNames.length + ')');
     assertDeepEq(serializedNames.filter((name) => !format.hasDeclaration(name)), [], 'every function serialized into the worker blob is declared');
-    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe']) {
+    for (const name of ['processM3U8', 'hookWorkerFetch', 'pruneStreamInfos', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'describeRequestUrl', 'shiftMediaSequence', 'getBackupSequenceOffset', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'isLiveRecordingReady', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe']) {
         assert(serializedNames.includes(name), name + ' is serialized into the worker blob');
     }
     const injectedOptions = [...blobSource.matchAll(/^\s*(\w+) = \$\{(\w+)\};/gm)];
@@ -1514,7 +1514,7 @@ async function liveRecordingTests(format) {
     const setup = (enabled) => {
         const W = format.loadWorker([
             'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
-            'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack',
+            'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'isLiveRecordingReady',
             'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist', 'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin',
             'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver',
             'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'getReplayDvrBase', 'rewriteReplayMaster', 'swapReplayAdPlaylists', 'getAccessToken',
@@ -1830,12 +1830,196 @@ async function liveRecordingTests(format) {
     assertEq(await pending, null, 'the break ended meanwhile: the late poll gets no recording');
     assertEq(t.info.ActiveLiveRecording, null, 'and does not start it again');
 
+    section('live recording: the backup search stops when it is ready (68.24.1)');
+    const tokens = (r) => r.gql.filter((g) => !g.body.query && !g.body.variables.isVod).map((g) => g.body.variables.playerType + (g.body.variables.playerType === 'site' && g.body.variables.platform !== 'web' ? '-' + g.body.variables.platform : '') + (g.signedOut ? '' : ' in'));
+    const lateTypes = ['site', 'popout', 'mobile_web', 'embed'];
+    const isLate = (type) => lateTypes.includes(type.replace(' in', ''));
+    t = setup(true);
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    assert(out.includes('vod.invalid'), 'ready: the recording plays');
+    let asked = tokens(t);
+    assert(asked.includes('autoplay') && asked.includes('autoplay in') && asked.includes('picture-by-picture') && asked.includes('picture-by-picture in'), 'the likely types are probed with both kinds of token');
+    assertDeepEq(asked.filter(isLate), [], 'the types probed last are left out');
+    let stopLogs = t.logs.filter((l) => l.includes('Backup search stopped after'));
+    assert(stopLogs.length === 1 && lateTypes.every((type) => stopLogs[0].includes(type)) && !stopLogs[0].includes('autoplay'), 'the log names what was not probed');
+    assertEq(t.info.SignedInBackupMode, false, 'the stream is back at its own kind of token');
+    // No recording, or the option off: every type is probed as before
+    for (const [enabled, video, message] of [[true, null, 'no recording'], [false, { id: '123456', status: 'RECORDING' }, 'option off']]) {
+        t = setup(enabled);
+        t.video = video;
+        await t.poll('live');
+        await t.poll('Amazon|1');
+        asked = tokens(t);
+        assert(lateTypes.every((type) => asked.includes(type) && asked.includes(type + ' in')), message + ': every type is probed with both kinds');
+        assert(!t.logs.some((l) => l.includes('Backup search stopped')), message + ': the search is not cut short');
+    }
+    // A clean type among the likely ones is still found, signed in too
+    t = setup(true);
+    const allLaden = t.realFetch;
+    t.realFetch = async (url) => {
+        if (t.gql.some((g) => !g.body.query && !g.body.variables.isVod && !g.signedOut) && url.startsWith('https://backup.invalid/')) return { status: 200, text: async () => t.live('backup.invalid', 'live') };
+        return allLaden(url);
+    };
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    assert(out.includes('backup.invalid') && !t.info.ActiveLiveRecording, 'a clean signed-in type wins over the recording');
+    // One kind of token only
+    t = setup(true);
+    t.W.SwitchBackupLogin = false;
+    await t.poll('live');
+    out = await t.poll('Amazon|1');
+    asked = tokens(t);
+    assert(out.includes('vod.invalid') && asked.length > 0 && !asked.some((type) => type.endsWith(' in') || isLate(type)), 'without signed-in backups it stops after the likely signed-out types');
+    // The recording was found but cannot be read: this poll gave up the rest, the next one probes everything
+    t = setup(true);
+    t.recordingStatus = 403;
+    await t.poll('live');
+    await t.poll('Amazon|1');
+    assertDeepEq(tokens(t).filter(isLate), [], 'unreadable recording: the first search was cut short');
+    await t.poll('Amazon|1');
+    asked = tokens(t);
+    assert(lateTypes.every((type) => asked.includes(type) && asked.includes(type + ' in')), 'unreadable recording: the next search probes the types left out');
+    // The ad when a channel is opened: the full order, nothing is left out
+    t = setup(true);
+    const midroll = t.live;
+    t.live = (host, title) => midroll(host, title).replace('"MIDROLL"', '"PREROLL"');
+    out = await t.poll('Amazon|1');
+    asked = tokens(t);
+    assert(out.includes('vod.invalid') && lateTypes.every((type) => asked.includes(type)) && !t.logs.some((l) => l.includes('Backup search stopped')), 'preroll: every type is probed before the recording plays');
+    // isLiveRecordingReady itself
+    const ready = t.W.isLiveRecordingReady;
+    const avc = { Codecs: 'avc1.64002A' };
+    const known = { LiveRecording: { master: 'm' }, LiveRecordingFailedBreak: 0, AdBreakStartedAt: 5 };
+    assertEq(ready(known, avc), true, 'ready: found, not failed, H.264');
+    assertEq(ready(known, { Codecs: 'hvc1.1.2.L123' }), false, 'not ready on HEVC: the recording waits for the codec swap');
+    assertEq(ready({ ...known, LiveRecordingFailedBreak: 5 }, avc), false, 'not ready: failed in this break');
+    t.W.LiveRecordingBackup = false;
+    assertEq(ready(known, avc), false, 'not ready: the option is off');
+    t.W.LiveRecordingBackup = true;
+    assertEq(ready({ ...known, LiveRecording: null }, avc), false, 'not ready: nothing looked up');
+    assertEq(ready({ ...known, LiveRecording: { master: null } }, avc), false, 'not ready: not found yet');
+
+    section('live recording: the end of the break (68.24.1)');
+    const onRecording = async () => {
+        const r = setup(true);
+        await r.poll('live');
+        await r.poll('Amazon|1');
+        assert(r.info.ActiveLiveRecording, 'the recording plays');
+        return r;
+    };
+    // Polls 10s apart without ad markers
+    t = await onRecording();
+    await t.poll('live', 10);
+    assertEq(t.info.IsShowingAd, true, 'polls 10s apart: one clean poll is not enough');
+    await t.poll('live', 10);
+    assertEq(t.info.IsShowingAd, false, 'polls 10s apart: the second one ends the break');
+    assertDeepEq(t.sent('ReloadPlayer'), [{ key: 'ReloadPlayer', kind: 'recording-end', endOfBreak: true }], 'and the player goes back to live');
+    assert(t.logs.some((l) => l.includes('on the live recording (2 playlist polls)')), 'the log counts the polls');
+    // Ads come back after one clean poll
+    t = await onRecording();
+    await t.poll('live', 2);
+    await t.poll('Amazon|1', 2);
+    await t.poll('live', 6);
+    assertEq(t.info.IsShowingAd, true, 'a clean poll after ads came back counts from the start');
+    // Twitch's live marker after the last ad
+    const marked = (r, liveSegments) => {
+        const at = (ms) => new Date(ms).toISOString();
+        const start = r.clock - (liveSegments + 2) * 2000;
+        const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:900',
+            '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="' + at(start - 30000) + '",DURATION=30.0,X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"',
+            '#EXT-X-DATERANGE:ID="source-2",CLASS="twitch-stream-source",START-DATE="' + at(start + 4000) + '",X-TV-TWITCH-STREAM-SOURCE="live"'];
+        for (let i = 0; i < liveSegments + 2; i++) {
+            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + at(start + i * 2000), '#EXTINF:2.000,' + (i < 2 ? 'Amazon|1' : 'live'), 'https://native.invalid/m' + i + '.ts');
+        }
+        return lines.join('\n');
+    };
+    t = await onRecording();
+    t.clock += 10000;
+    out = await t.W.processM3U8(variantUrl, marked(t, 3), t.realFetch);
+    assert(t.info.IsShowingAd && out.includes('vod.invalid'), 'three live segments after the ad: not over yet');
+    t.clock += 10000;
+    out = await t.W.processM3U8(variantUrl, marked(t, 8), t.realFetch);
+    assert(!t.info.IsShowingAd && out.includes('native.invalid'), 'marked live with 8 live segments: over on this poll');
+    // Without the recording the rule is the old one
+    t = setup(false);
+    await t.poll('live');
+    await t.poll('Amazon|1');
+    t.clock += 2000;
+    await t.W.processM3U8(variantUrl, marked(t, 8), t.realFetch);
+    assertEq(t.info.IsShowingAd, true, 'not on the recording: the live marker still needs three polls');
+    await t.poll('live', 5);
+    assertEq(t.info.IsShowingAd, true, 'not on the recording: two clean polls 5s apart do not end the break');
+
+    section('live recording: restarting the player (68.24.1)');
+    const restartWith = ({ paused = false, corePaused = false, intent = false, emptyBuffer = false, hidden = false, noPlayer = false }) => {
+        const r = { logs: [], tasks: [], diags: [], plays: 0 };
+        const player = { isPaused: () => paused, core: { paused: corePaused }, play() { r.plays++; return Promise.reject(new Error('blocked')); } };
+        r.ctx = format.loadMain(['restartPlayerForLiveRecording'], {
+            console: { log: (m) => r.logs.push(String(m)) },
+            isVideoPresentationHidden: () => hidden,
+            getPlayerAndState: () => noPlayer ? null : ({ player, state: {} }),
+            playerBufferState: { userPauseIntent: intent, pausedByEmptyBuffer: emptyBuffer, weJustPaused: 0, lastFixTime: 0 },
+            doTwitchPlayerTask: (...args) => r.tasks.push(args),
+            startSwitchPlaybackDiag: (label) => r.diags.push(label)
+        });
+        r.ctx.restartPlayerForLiveRecording();
+        r.state = r.ctx.playerBufferState;
+        return r;
+    };
+    let r = restartWith({});
+    assertDeepEq(r.tasks, [[true, false]], 'a running player: pause/play as before');
+    assertEq(r.plays, 0, 'a running player: no extra play');
+    assertDeepEq(r.diags, ['live recording'], 'the playback diagnostic starts');
+    r = restartWith({ paused: true });
+    assert(r.plays === 1 && r.tasks.length === 0 && r.state.weJustPaused > 0 && r.state.lastFixTime > 0, 'a paused player nobody paused is started');
+    assertDeepEq(r.diags, ['live recording'], 'and measured');
+    assertEq(restartWith({ corePaused: true }).plays, 1, 'paused in the player core only: started too');
+    r = restartWith({ paused: true, intent: true, emptyBuffer: true });
+    assert(r.plays === 1 && r.state.userPauseIntent === false, 'paused by an empty buffer: started, and no longer taken for the user\'s pause');
+    r = restartWith({ paused: true, intent: true });
+    assert(r.plays === 0 && r.tasks.length === 0 && r.diags.length === 0 && r.state.userPauseIntent === true, 'paused by the user: left alone');
+    assert(r.logs.some((l) => l.includes('the user paused the player')), 'and logged');
+    r = restartWith({ hidden: true });
+    assert(r.plays === 0 && r.tasks.length === 0 && r.diags.length === 0 && r.logs.some((l) => l.includes('tab is hidden')), 'a hidden tab is not paused and played (#61), and says so');
+    assertDeepEq(restartWith({ noPlayer: true }).tasks, [[true, false]], 'no player found: doTwitchPlayerTask reports it');
+    // What counts as a pause from an empty buffer
+    const pauseCtx = format.loadMain(['getBufferAhead', 'isEmptyBufferPause'], { playerBufferState: { inAdBreak: true, lastUserInputAt: 0 } });
+    const videoWith = (ahead) => ({ currentTime: 10, buffered: { length: 1, start: () => 0, end: () => 10 + ahead } });
+    assertEq(pauseCtx.isEmptyBufferPause(videoWith(0.1), 10000), true, 'ad break, 0.1s buffered, no input: an empty buffer');
+    assertEq(pauseCtx.isEmptyBufferPause(videoWith(3), 10000), false, '3s buffered: not an empty buffer');
+    assertEq(pauseCtx.isEmptyBufferPause(null, 10000), false, 'buffer unknown: not an empty buffer');
+    pauseCtx.playerBufferState.lastUserInputAt = 9000;
+    assertEq(pauseCtx.isEmptyBufferPause(videoWith(0.1), 10000), false, 'the user clicked 1s before: the user\'s pause');
+    pauseCtx.playerBufferState.lastUserInputAt = 0;
+    pauseCtx.playerBufferState.inAdBreak = false;
+    assertEq(pauseCtx.isEmptyBufferPause(videoWith(0.1), 10000), false, 'outside an ad break: not used');
+    assert(/addEventListener\('pause', \(\) => \{\s*playerBufferState\.pausedByEmptyBuffer = isEmptyBufferPause\(video, Date\.now\(\)\);/.test(format.source()), 'every pause of the player is classified');
+    // The playback diagnostic: the recording's start does not throw away the samples of the ad start
+    const diag = { logs: [], tick: null, now: 1000 };
+    const diagCtx = format.loadMain(['switchDiagTimer', 'switchDiagFinish', 'startSwitchPlaybackDiag'], {
+        console: { log: (m) => diag.logs.push(String(m)) },
+        Date: class extends Date { static now() { return diag.now; } },
+        getPlayerVideoElement: () => ({ currentTime: 5, buffered: { length: 0 }, paused: true, readyState: 4 }),
+        setInterval: (fn) => { diag.tick = fn; return 1; }, clearInterval() { diag.tick = null; }
+    });
+    const run = (seconds) => { for (let i = 0; i < seconds * 4 && diag.tick; i++) { diag.now += 250; diag.tick(); } };
+    diagCtx.startSwitchPlaybackDiag('ad start');
+    run(5);
+    diagCtx.startSwitchPlaybackDiag('live recording');
+    assert(diag.logs.length === 2 && diag.logs[0].includes('(ad start) — frozen 4.75s of 5s'), 'the ad start samples so far are logged');
+    run(21);
+    assert(diag.logs.length === 4 && diag.logs[2].includes('(live recording) — frozen 19.75s of 20s') && diag.tick === null, 'the recording gets its own 20s');
+    diagCtx.startSwitchPlaybackDiag('ad start');
+    run(5);
+    diagCtx.startSwitchPlaybackDiag('ad end');
+    assertEq(diag.logs.length, 4, 'any other new diagnostic replaces the old one silently, as before');
+
     section('live recording: main thread (68.24.0)');
     const main = format.loadMain(['isRecoveryReloadKind', 'adblockBannerText'], {});
     assertEq(main.isRecoveryReloadKind('recording-end'), true, 'the reload after it also replaces a healthy player');
     assert(main.adblockBannerText({ hasAds: true, isMidroll: true, allBackupsAdLaden: true, liveRecording: true }).includes('Playing the recording of this stream'), 'the banner says what plays');
-    const restart = /e\.data\.key == 'PauseResumePlayer'\) \{([\s\S]*?)doTwitchPlayerTask\(true, false\);/.exec(format.declarationSource('hookWindowWorker'));
-    assert(restart && /if \(e\.data\.liveRecording && isVideoPresentationHidden\(\)\) \{\s*return;\s*\}/.test(restart[1]), 'a hidden tab is not paused and played');
+    assert(/e\.data\.key == 'PauseResumePlayer'\) \{\s*(?:\/\/[^\n]*\s*)*if \(e\.data\.liveRecording\) \{\s*restartPlayerForLiveRecording\(\);\s*return;\s*\}\s*doTwitchPlayerTask\(true, false\);/.test(format.declarationSource('hookWindowWorker')), 'the recording has its own restart, every other pause/play is unchanged');
     assert(/localStorage\.getItem\('twitchAdSolutions_liveRecordingBackup'\) === 'true'\) \{\s*LiveRecordingBackup = true;/.test(format.source()), 'the option switches it on');
 }
 
@@ -1848,7 +2032,7 @@ async function liveRecordingTests(format) {
 async function backupTests(format) {
     const W = format.loadWorker([
         'hasAdTags', 'getMatchedAdSignifiers', 'parseAttributes', 'getStreamUrlForResolution', 'stripAdSegments',
-        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
+        'createStreamInfo', 'getBackupSequenceOffset', 'shiftMediaSequence', 'alignReturnFromBackup', 'getBackupSwitchAlignment', 'keepActiveCleanBackupFirst', 'moveLateMidrollTypesBack', 'isLiveRecordingReady', 'noteServedSegments', 'noteSegmentFetch', 'armReloadPositionProbe', 'describeRequestUrl', 'isReplayPlaylist', 'noteUntrackedPlaylist',
         'planUntrackedAdReload', 'videoCodecFamily', 'warmBackupSession', 'parseBackupCandidate', 'useSignedOutBackupToken', 'mayTryOtherBackupLogin', 'switchBackupLogin', 'beginBackupSearch', 'endBackupSearch', 'applyBackupPlaySession', 'noteSignedOutBackupResult', 'shouldKeepAdLadenSession', 'isCodecSwapSettling', 'getLiveResumeMs', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'backupPlaylistHasAds', 'processM3U8'
     ]);
     const logs = [];

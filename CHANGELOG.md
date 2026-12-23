@@ -1,3 +1,16 @@
+## v68.24.2 (2026-12-23)
+
+Only the optional live recording (`liveRecordingBackup`, off by default) changes.
+
+### Fixed
+- **The live recording is found when vaft uses signed-in backups.** vaft asked Twitch for the recording with the same kind of token as the backups. In a field log (v140) every signed-out request found it (2 of 2), and none of the five signed-in ones did: the log said "the channel does not record this stream" although the recording was there. In the one break without a clean backup it was therefore found only a minute later, and the picture stood for at least 50 s. vaft now always asks signed out, as TTV-AB does (GosuDRM/TTV-AB). The backups keep their own kind of token.
+
+### Changed
+- `Live recording not available — …` now says whether Twitch refused the lookup (with its message), lists no running stream, or the channel does not record.
+
+### Tests
+- 2317 checks: the lookup with signed-in backups, with the signed-in fallback and with signed-out backups switched off, and the logged reasons. Each change was checked by reverting it (8 reverts, each fails a test).
+
 ## v68.24.1 (2026-12-23)
 
 Only the optional live recording (`liveRecordingBackup`, off by default) changes. Without the option every ad break is handled as before.

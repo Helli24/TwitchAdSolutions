@@ -1900,6 +1900,42 @@ async function liveRecordingTests(format) {
     assertEq(ready({ ...known, LiveRecording: null }, avc), false, 'not ready: nothing looked up');
     assertEq(ready({ ...known, LiveRecording: { master: null } }, avc), false, 'not ready: not found yet');
 
+    section('live recording: looked up signed out (68.24.2)');
+    // Field log 23.12. (v140): the stream's backups were signed in, and the signed-in lookup found no recording
+    for (const [change, message] of [
+        [(r) => { r.info.SignedInBackupMode = true; }, 'signed-in backups after a win'],
+        [(r) => { r.info.SignedInBackupFallback = true; }, 'signed-in fallback'],
+        [(r) => { r.W.BackupTokensSignedOut = false; }, 'signed-out backups switched off']
+    ]) {
+        t = setup(true);
+        change(t);
+        const answer = t.W.gqlRequest;
+        t.W.gqlRequest = async (body, signedOut) => body.query && !signedOut ? { status: 200, json: async () => ({ data: { user: { stream: null } } }) } : answer(body, signedOut);
+        await t.poll('live');
+        out = await t.poll('Amazon|1');
+        assert(out.includes('vod.invalid'), message + ': the recording is found and plays');
+        assert(t.gql.filter((g) => g.body.query || g.body.variables.isVod).every((g) => g.signedOut === true), message + ': lookup and token are requested signed out');
+        assert(new URL(t.fetched.find((u) => u.includes('usher.ttvnw.net/vod/'))).searchParams.has('play_session_id'), message + ': with its own play session');
+        assert(t.gql.some((g) => !g.body.query && !g.body.variables.isVod && !g.signedOut), message + ': the backups still use their own kind of token');
+    }
+    // The log says why nothing was found
+    for (const [reply, reason] of [
+        [{ errors: [{ message: 'failed integrity check' }], data: { user: null } }, 'the recording lookup was refused: failed integrity check'],
+        [{ message: 'must provide a valid Client-ID' }, 'the recording lookup was refused: must provide a valid Client-ID'],
+        [{ data: { user: { stream: null } } }, 'Twitch lists no running stream for the channel'],
+        [{ data: { user: { stream: { archiveVideo: null } } } }, 'the channel does not record this stream'],
+        [null, 'Twitch lists no running stream for the channel']
+    ]) {
+        t = setup(true);
+        t.W.gqlRequest = async () => ({ status: 200, json: async () => reply });
+        assertEq(await t.W.findLiveRecording(t.info, t.realFetch), null, reason + ': nothing to play');
+        assert(t.logs.some((l) => l.includes('Live recording not available — ' + reason + ' (')), 'logged: ' + reason);
+    }
+    t = setup(true);
+    t.W.gqlRequest = async () => ({ status: 200, json: async () => ({ errors: [{ message: 'x'.repeat(500) }] }) });
+    await t.W.findLiveRecording(t.info, t.realFetch);
+    assert(t.logs[0].includes('x'.repeat(200) + ' (') && t.logs[0].length < 350, 'a long message is cut');
+
     section('live recording: the end of the break (68.24.1)');
     const onRecording = async () => {
         const r = setup(true);
